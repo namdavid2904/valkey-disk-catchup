@@ -1,4 +1,5 @@
 #include "server.h"
+#include "module.h"
 #include "repl_fanout.h"
 
 /* Grants up to want bytes at rate bytes/s, bursting at most one second of rate. Rate 0 is unlimited. */
@@ -48,7 +49,21 @@ static void serverDrop(uint64_t id) {
     if (c) freeClientAsync(c);
 }
 
-catchupFanoutOps catchupOps = {NULL, NULL, serverWrite, serverPending, serverDrop, catchupAllowance};
+static void serverDone(uint64_t id, long long off) {
+    client *c = lookupClientByID(id);
+    if (!c) return;
+    waitForClientIO(c);
+    c->flag.replica = 1;
+    c->repl_data->repl_state = REPLICA_STATE_ONLINE;
+    c->repl_data->repl_ack_time = server.unixtime;
+    c->repl_data->repl_start_cmd_stream_on_ack = 0;
+    listAddNodeTail(server.replicas, c);
+    addReplyReplicationBacklog(c, off);
+    refreshGoodReplicasCount();
+    moduleFireServerEvent(VALKEYMODULE_EVENT_REPLICA_CHANGE, VALKEYMODULE_SUBEVENT_REPLICA_CHANGE_ONLINE, NULL);
+}
+
+catchupFanoutOps catchupOps = {NULL, serverDone, serverWrite, serverPending, serverDrop, catchupAllowance};
 catchupFanoutStats catchupStats;
 static list *groups;
 static list *dropped;
@@ -107,6 +122,20 @@ int catchupFanoutJoin(uint64_t id, const char *name, const char *replid, long lo
     g->names = zrealloc(g->names, sizeof(sds) * (g->n + 1));
     g->ids[g->n] = id;
     g->names[g->n++] = sdsnew(name);
+    return C_OK;
+}
+
+int catchupFanoutServe(client *c, long long offset) {
+    if (c->repl_data->associated_rdb_client_id) return C_ERR;
+    if (catchupFanoutJoin(c->id, replicationGetReplicaName(c), objectGetVal(c->argv[1]), offset, ustime()) != C_OK) return C_ERR;
+    char buf[128];
+    int len;
+    if (c->repl_data->replica_capa & REPLICA_CAPA_PSYNC2) {
+        len = snprintf(buf, sizeof(buf), "+CONTINUE %s\r\n", server.replid);
+    } else {
+        len = snprintf(buf, sizeof(buf), "+CONTINUE\r\n");
+    }
+    addReplyProto(c, buf, len);
     return C_OK;
 }
 

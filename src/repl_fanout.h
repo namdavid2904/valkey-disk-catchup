@@ -19,9 +19,8 @@ long long catchupAllowance(long long want);
 typedef struct catchupFanoutOps {
     /* Suffix bytes at off: count read, 0 once the ring covers off, -1 on error. Set by the suffix code. */
     long long (*read)(const char *replid, long long off, char *buf, long long len);
-    /* Gap sent and the reply buffer is empty; make the client a replica and continue it from the
-     * in-memory ring at off. Until this call the client must not be flagged as a replica, because
-     * the gap goes through its reply buffer. Set by the suffix code. */
+    /* Gap sent and the reply buffer drained: makes the client a replica and continues it from the ring
+     * at off. Until then the client is not flagged as a replica, since the gap uses its reply buffer. */
     void (*done)(uint64_t id, long long off);
     int (*write)(uint64_t id, const char *buf, long long len); /* -1 if the client is gone */
     long long (*pending)(uint64_t id);                         /* queued output bytes, -1 if gone */
@@ -44,9 +43,12 @@ typedef struct catchupFanoutStats {
 extern catchupFanoutOps catchupOps;
 extern catchupFanoutStats catchupStats;
 
-/* name is replicationGetReplicaName(c). C_ERR means do a full sync: no suffix reader yet, or
- * this replica was dropped from its last group. Call it before writing +CONTINUE: C_ERR has sent
- * nothing, so the caller can still answer FULLRESYNC. */
+struct client;
+/* The DISK answer to PSYNC: queues c for the gap from offset and replies +CONTINUE. C_ERR has sent
+ * nothing, so the caller can still full sync. */
+int catchupFanoutServe(struct client *c, long long offset);
+/* name is replicationGetReplicaName(c). C_ERR means do a full sync: no suffix reader yet, or this
+ * replica was dropped from its last group. */
 int catchupFanoutJoin(uint64_t id, const char *name, const char *replid, long long start, long long now_us);
 void catchupFanoutStep(long long now_us);
 void catchupFanoutReset(void);
