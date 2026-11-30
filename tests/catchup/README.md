@@ -25,7 +25,7 @@ It prints one CSV row:
 | `rps`, `away_ms` | write rate cap during the outage (0 = as fast as possible) and how long the replicas were away |
 | `full_syncs`, `partial_syncs` | how the primary answered the reconnects |
 | `repl_out_bytes` | bytes the primary sent to replicas during recovery |
-| `disk_bytes_read` | suffix bytes read for catch-up (blank on builds without the fanout INFO fields from #4) |
+| `disk_bytes_read` | suffix bytes read for catch-up (blank on builds without the fanout INFO fields from #2) |
 | `recovery_ms` | resume to fully caught up, including the replica's reconnect delay of up to 1 s |
 | `digest_match` | 1 if `DEBUG DIGEST` on every replica equals the primary's after recovery, else 0 (a wrong-history apply shows here) |
 | `insync_p50_ms`, `insync_p99_ms`, `insync_max_ms` | with `INSYNC=1`, SET plus `WAIT 1` latency on the primary during recovery, served by a replica that never disconnected |
