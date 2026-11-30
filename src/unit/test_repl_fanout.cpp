@@ -179,7 +179,7 @@ TEST_F(CatchupFanoutTest, ZeroDelayStartsOnTheNextStep) {
     suffix_end = 200;
     catchupFanoutJoin(1, nm(1).c_str(), ID_A, 100, 0);
     catchupFanoutStep(0);
-    EXPECT_EQ(replicas[1].done_at, 200);
+    EXPECT_EQ(replicas[1].received, 100);
 }
 
 TEST_F(CatchupFanoutTest, DifferentStartOrReplidGetsItsOwnRead) {
@@ -262,6 +262,21 @@ TEST_F(CatchupFanoutTest, ALoneSlowReplicaIsNotDropped) {
     replicas[1].drains = true;
     runToEnd(1000000);
     EXPECT_EQ(replicas[1].done_at, suffix_end);
+}
+
+TEST_F(CatchupFanoutTest, HandoffWaitsUntilTheGapHasLeftTheOutputBuffer) {
+    server.repl_catchup_delay_ms = 0;
+    suffix_end = 100 + 4096;
+    catchupFanoutJoin(1, nm(1).c_str(), ID_A, 100, 0);
+    replicas[1].drains = false;
+    catchupFanoutStep(1);
+    EXPECT_EQ(replicas[1].received, 4096);
+    EXPECT_EQ(replicas[1].done_at, -1);
+    EXPECT_EQ(catchupFanoutWaiting(), 1u);
+    replicas[1].pending = 0;
+    catchupFanoutStep(2);
+    EXPECT_EQ(replicas[1].done_at, suffix_end);
+    EXPECT_EQ(catchupFanoutWaiting(), 0u);
 }
 
 TEST_F(CatchupFanoutTest, GoneClientIsForgottenWithoutAFallback) {

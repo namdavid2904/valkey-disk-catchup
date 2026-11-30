@@ -19,7 +19,9 @@ long long catchupAllowance(long long want);
 typedef struct catchupFanoutOps {
     /* Suffix bytes at off: count read, 0 once the ring covers off, -1 on error. Set by the suffix code. */
     long long (*read)(const char *replid, long long off, char *buf, long long len);
-    /* Gap sent; continue this replica from the in-memory ring at off. Set by the suffix code. */
+    /* Gap sent and the reply buffer is empty; make the client a replica and continue it from the
+     * in-memory ring at off. Until this call the client must not be flagged as a replica, because
+     * the gap goes through its reply buffer. Set by the suffix code. */
     void (*done)(uint64_t id, long long off);
     int (*write)(uint64_t id, const char *buf, long long len); /* -1 if the client is gone */
     long long (*pending)(uint64_t id);                         /* queued output bytes, -1 if gone */

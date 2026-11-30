@@ -40,7 +40,7 @@ static int serverWrite(uint64_t id, const char *buf, long long len) {
 static long long serverPending(uint64_t id) {
     client *c = lookupClientByID(id);
     if (!c || c->flag.close_asap) return -1;
-    return getClientOutputBufferMemoryUsage(c);
+    return getClientOutputBufferMemoryUsage(c) + c->bufpos;
 }
 
 static void serverDrop(uint64_t id) {
@@ -152,17 +152,25 @@ static int groupStep(catchupGroup *g) {
         if (g->n == 0) return 0;
         /* The group moves at its fastest waiter's pace; the slow ones queue up until dropped. */
         if (fastest >= CATCHUP_HIGH_WATER) return 1;
-        long long want = catchupOps.allow((long long)CATCHUP_CHUNK * g->n) / g->n;
-        if (want == 0) return 1;
-        long long n = catchupOps.read(g->replid, g->cursor, buf, want);
+        long long n = catchupOps.read(g->replid, g->cursor, buf, CATCHUP_CHUNK);
         if (n < 0) {
             while (g->n) dropWaiter(g, 0);
             return 0;
         }
         if (n == 0) {
-            for (int i = 0; i < g->n; i++) catchupOps.done(g->ids[i], g->cursor);
-            return 0;
+            /* A replica client must have an empty reply buffer, so a waiter goes live only once drained. */
+            for (int i = 0; i < g->n;) {
+                if (catchupOps.pending(g->ids[i]) > 0) {
+                    i++;
+                    continue;
+                }
+                catchupOps.done(g->ids[i], g->cursor);
+                removeWaiter(g, i);
+            }
+            return g->n > 0;
         }
+        n = catchupOps.allow(n * g->n) / g->n;
+        if (n == 0) return 1;
         for (int i = 0; i < g->n;) {
             if (catchupOps.write(g->ids[i], buf, n) < 0) {
                 removeWaiter(g, i);
