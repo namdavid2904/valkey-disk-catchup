@@ -32,6 +32,7 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 #include "server.h"
+#include "repl_fanout.h"
 #include "connection.h"
 #include "monotonic.h"
 #include "cluster.h"
@@ -1935,6 +1936,8 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
          * wake them up ASAP. */
         if (listLength(server.clients_waiting_acks) && prev_fsynced_reploff != server.fsynced_reploff) dont_sleep = 1;
     }
+
+    if (catchupFanoutWaiting()) catchupFanoutStep(ustime());
 
     /* Handle writes with pending output buffers. */
     int client_writes = handleClientsWithPendingWrites();
@@ -6622,6 +6625,14 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 replica_id++;
             }
         }
+        info = sdscatprintf(info,
+                            FMTARGS(
+                                "catchup_groups_waiting:%lu\r\n", catchupFanoutWaiting(),
+                                "catchup_disk_bytes_read:%lld\r\n", catchupStats.disk_bytes_read,
+                                "catchup_bytes_sent:%lld\r\n", catchupStats.bytes_sent,
+                                "catchup_shared_reads:%lld\r\n", catchupStats.groups,
+                                "catchup_waiters_coalesced:%lld\r\n", catchupStats.waiters_coalesced,
+                                "catchup_fallbacks:%lld\r\n", catchupStats.fallbacks));
         info = sdscatprintf(
             info,
             FMTARGS(
