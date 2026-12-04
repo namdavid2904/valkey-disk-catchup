@@ -26,6 +26,8 @@ typedef struct catchupGroup {
     long long cursor;
     long long ready_us;
     int started;
+    long long buf_pos, buf_len; /* unsent bytes are buf[buf_pos..buf_len), starting at cursor */
+    char buf[CATCHUP_CHUNK];
     uint64_t *ids;
     sds *names;
     int n;
@@ -161,7 +163,6 @@ static void dropWaiter(catchupGroup *g, int i) {
 
 /* Sends at most CATCHUP_HIGH_WATER bytes. Returns 0 once the group is finished. */
 static int groupStep(catchupGroup *g) {
-    static char buf[CATCHUP_CHUNK];
     long long sent = 0;
     while (sent < CATCHUP_HIGH_WATER) {
         long long fastest = LLONG_MAX;
@@ -181,12 +182,17 @@ static int groupStep(catchupGroup *g) {
         if (g->n == 0) return 0;
         /* The group moves at its fastest waiter's pace; the slow ones queue up until dropped. */
         if (fastest >= CATCHUP_HIGH_WATER) return 1;
-        long long n = catchupOps.read(g->replid, g->cursor, buf, CATCHUP_CHUNK);
-        if (n < 0) {
-            while (g->n) dropWaiter(g, 0);
-            return 0;
+        if (g->buf_pos == g->buf_len) {
+            long long got = catchupOps.read(g->replid, g->cursor, g->buf, CATCHUP_CHUNK);
+            if (got < 0) {
+                while (g->n) dropWaiter(g, 0);
+                return 0;
+            }
+            catchupStats.disk_bytes_read += got;
+            g->buf_pos = 0;
+            g->buf_len = got;
         }
-        if (n == 0) {
+        if (g->buf_len == 0) {
             /* A replica client must have an empty reply buffer, so a waiter goes live only once drained. */
             for (int i = 0; i < g->n;) {
                 if (catchupOps.pending(g->ids[i]) > 0) {
@@ -198,17 +204,18 @@ static int groupStep(catchupGroup *g) {
             }
             return g->n > 0;
         }
-        n = catchupOps.allow(n * g->n) / g->n;
+        /* Bytes the cap holds back stay in buf, so each suffix byte is read once. */
+        long long n = catchupOps.allow((g->buf_len - g->buf_pos) * g->n) / g->n;
         if (n == 0) return 1;
         for (int i = 0; i < g->n;) {
-            if (catchupOps.write(g->ids[i], buf, n) < 0) {
+            if (catchupOps.write(g->ids[i], g->buf + g->buf_pos, n) < 0) {
                 removeWaiter(g, i);
                 continue;
             }
             catchupStats.bytes_sent += n;
             i++;
         }
-        catchupStats.disk_bytes_read += n;
+        g->buf_pos += n;
         g->cursor += n;
         sent += n;
     }

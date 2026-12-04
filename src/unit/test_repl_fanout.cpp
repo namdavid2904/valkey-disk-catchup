@@ -78,6 +78,7 @@ struct FakeReplica {
 static std::map<uint64_t, FakeReplica> replicas;
 static long long suffix_end; /* read returns 0 at this offset */
 static long long read_calls;
+static long long read_bytes;
 static bool read_fails;
 static long long allow_left; /* bytes the cap still grants, -1 = unlimited */
 
@@ -86,6 +87,7 @@ static long long fakeRead(const char *, long long off, char *buf, long long len)
     if (read_fails) return -1;
     long long n = suffix_end - off < len ? suffix_end - off : len;
     memset(buf, 'x', n);
+    read_bytes += n;
     return n;
 }
 static void fakeDone(uint64_t id, long long off) {
@@ -124,6 +126,7 @@ class CatchupFanoutTest : public ::testing::Test {
         replicas.clear();
         suffix_end = 0;
         read_calls = 0;
+        read_bytes = 0;
         read_fails = false;
         allow_left = -1;
         server.repl_catchup_delay_ms = 1000;
@@ -310,7 +313,7 @@ TEST_F(CatchupFanoutTest, BandwidthCapLimitsBytesPerStep) {
     catchupFanoutStep(1000000);
     /* The cap counts every byte sent, so two replicas share it. */
     EXPECT_EQ(catchupStats.bytes_sent, 40000);
-    EXPECT_EQ(catchupStats.disk_bytes_read, 20000);
+    EXPECT_EQ(catchupStats.disk_bytes_read, read_bytes);
     EXPECT_EQ(replicas[1].received, 20000);
     EXPECT_EQ(replicas[2].received, 20000);
 }
@@ -321,6 +324,22 @@ TEST_F(CatchupFanoutTest, BandwidthCapNeverOvershootsWithUnevenSplit) {
     for (uint64_t id = 1; id <= 3; id++) catchupFanoutJoin(id, nm(id).c_str(), ID_A, 100, 0);
     catchupFanoutStep(1000000);
     EXPECT_LE(catchupStats.bytes_sent, 40000);
-    EXPECT_EQ(catchupStats.bytes_sent, 3 * catchupStats.disk_bytes_read);
+    EXPECT_EQ(replicas[1].received, replicas[2].received);
+    EXPECT_EQ(replicas[1].received, replicas[3].received);
     EXPECT_GT(catchupStats.bytes_sent, 40000 - 3);
+}
+
+TEST_F(CatchupFanoutTest, BandwidthCapReadsEachSuffixByteOnce) {
+    suffix_end = 100 + 1024 * 1024;
+    catchupFanoutJoin(1, nm(1).c_str(), ID_A, 100, 0);
+    catchupFanoutJoin(2, nm(2).c_str(), ID_A, 100, 0);
+    for (int i = 0; i < 100000 && catchupFanoutWaiting(); i++) {
+        allow_left = 10000;
+        catchupFanoutStep(1000000);
+        for (auto &kv : replicas) kv.second.pending = 0;
+    }
+    EXPECT_EQ(read_bytes, 1024 * 1024);
+    EXPECT_EQ(catchupStats.disk_bytes_read, 1024 * 1024);
+    EXPECT_EQ(replicas[1].received, 1024 * 1024);
+    EXPECT_EQ(replicas[2].received, 1024 * 1024);
 }
