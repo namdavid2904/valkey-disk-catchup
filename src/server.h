@@ -3258,6 +3258,7 @@ int replicationSetupReplicaForFullResync(client *replica, long long offset);
 void changeReplicationId(void);
 void clearReplicationId2(void);
 void replHoldAdd(const char *name, const char *replid, long long ack_off);
+int replHoldExists(const char *name);
 void replHoldRemove(const char *name);
 void replHoldOnReplicaDisconnect(client *c);
 int replHoldIsValid(const replHold *h);

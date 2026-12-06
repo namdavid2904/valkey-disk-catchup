@@ -139,11 +139,12 @@ int bg_unlink(const char *filename) {
  * trims them. No holds means nothing needs to be spilled.
  *
  * A hold goes away when the replica comes back and PSYNC is decided (MEMORY
- * or FULL), when it expires (catchup-hold-ttl), when its replication history
- * is no longer valid, when the suffix file no longer covers its offset, or
- * when the backlog is freed. No backlog means no holds: a hold promises bytes
- * from our history, and once the backlog is gone we can never serve them (the
- * replication ID may stay the same, e.g. in replicationAttachToNewPrimary()).
+ * or FULL), when a DISK handoff completes, when it expires
+ * (catchup-hold-ttl), when its replication history is no longer valid, when
+ * the suffix file no longer covers its offset, or when the backlog is freed.
+ * No backlog means no holds: a hold promises bytes from our history, and once
+ * the backlog is gone we can never serve them (the replication ID may stay the
+ * same, e.g. in replicationAttachToNewPrimary()).
  *
  * Hold identity (the "name"), shared with the suffix code (P2):
  * - It is replicationGetReplicaName(c): the address from REPLCONF ip-address
@@ -157,8 +158,9 @@ int bg_unlink(const char *filename) {
  * - Two replicas sharing a name (same IP, e.g. behind NAT, and same listening
  *   port) share one hold. The worst case is a FULL resync for one of them,
  *   never wrong data: every PSYNC still runs its own history/offset checks.
- * - P2 removes the hold with replHoldRemove(replicationGetReplicaName(c)) on
- *   the reconnecting client once a DISK catch-up has been sent. */
+ * - A DISK answer keeps the hold. The DISK handoff removes it with
+ *   replHoldRemove(replicationGetReplicaName(c)) once the gap has left the
+ *   replica's output buffer and the replica goes live. */
 
 static listNode *replHoldFind(const char *name) {
     listIter li;
@@ -199,6 +201,10 @@ void replHoldOnReplicaDisconnect(client *c) {
     if (c->repl_data->repl_state != REPLICA_STATE_ONLINE) return;
     if (c->repl_data->repl_ack_off <= 0 || c->repl_data->replica_listening_port == 0) return;
     replHoldAdd(replicationGetReplicaName(c), server.replid, c->repl_data->repl_ack_off);
+}
+
+int replHoldExists(const char *name) {
+    return server.catchup_holds && replHoldFind(name) != NULL;
 }
 
 void replHoldRemove(const char *name) {
@@ -273,7 +279,8 @@ void replHoldsSuffixBaseMoved(long long new_base) {
  *   too_old:     the backlog exists and already trimmed the offset. Only this
  *                case may use disk or a sibling. No backlog, or an offset
  *                ahead of ours, is always FULL.
- *   in_suffix:   the suffix file covers the offset (P2).
+ *   in_suffix:   the suffix file covers the offset (P2) and we have a hold
+ *                for this replica.
  *   sibling_has: a sibling replica covers the offset (P3). */
 catchupDecision catchupDecide(int history_ok, int in_ring, int too_old, int in_suffix, int sibling_has) {
     if (!history_ok) return CATCHUP_FULL;
@@ -1131,14 +1138,18 @@ int primaryTryPartialResynchronization(client *c, long long psync_offset) {
         /* Disk catch-up: the history matched but the memory backlog can't serve
          * this offset. Ask the suffix file, then a sibling, else FULL. */
         int too_old = server.repl_backlog && psync_offset < server.repl_backlog->offset;
-        catchupDecision decision = catchupDecide(1, 0, too_old, too_old && replSuffixHasRange(psync_offset),
+        /* DISK also needs a hold for this replica. Without one nothing keeps
+         * the suffix from trimming the bytes it is reading, and a replica
+         * dropped from a catch-up (its hold removed) would get DISK again. */
+        int in_suffix = too_old && replHoldExists(replicationGetReplicaName(c)) && replSuffixHasRange(psync_offset);
+        catchupDecision decision = catchupDecide(1, 0, too_old, in_suffix,
                                                  too_old && catchupSiblingHasRange(psync_offset));
         if (decision != CATCHUP_FULL) {
             serverLog(LL_NOTICE, "Catch-up decision for replica %s: %s", replicationGetReplicaName(c),
                       catchupDecisionName(decision));
         }
-        /* On DISK the hold is kept: the suffix code removes it once the gap is
-         * sent, so the file is not trimmed under the reader. */
+        /* On DISK the hold is kept, so the file is not trimmed under the
+         * reader. The DISK handoff removes it. */
         if (decision == CATCHUP_DISK && replSuffixServe(c, psync_offset) == C_OK) return C_OK;
         if (decision == CATCHUP_REDIRECT && catchupRedirectServe(c, psync_offset) == C_OK) {
             replHoldRemove(replicationGetReplicaName(c));

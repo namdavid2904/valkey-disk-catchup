@@ -114,6 +114,18 @@ TEST_F(CatchupTest, AddReplaceRemove) {
     EXPECT_EQ(-1, replHoldsMinOffset());
 }
 
+/* PSYNC answers DISK only to a replica we hold bytes for. */
+TEST_F(CatchupTest, HoldExistsByName) {
+    EXPECT_FALSE(replHoldExists("127.0.0.1:7002"));
+
+    replHoldAdd("127.0.0.1:7002", ID_A, 100);
+    EXPECT_TRUE(replHoldExists("127.0.0.1:7002"));
+    EXPECT_FALSE(replHoldExists("127.0.0.1:7003"));
+
+    replHoldRemove("127.0.0.1:7002");
+    EXPECT_FALSE(replHoldExists("127.0.0.1:7002"));
+}
+
 TEST_F(CatchupTest, SuffixBaseMovedDropsUncoveredHolds) {
     replHoldAdd("r1:1", ID_A, 99);  /* needs 100 */
     replHoldAdd("r2:1", ID_A, 199); /* needs 200 */
