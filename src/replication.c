@@ -194,13 +194,29 @@ void replHoldAdd(const char *name, const char *replid, long long ack_off) {
  * before freeClientReplicationData() releases the replica's backlog blocks,
  * which may trim them right away. Skip MONITOR clients, replicas still in a
  * full sync, rdb-only clients, and replicas that never ACKed or never told us
- * their listening port (we could not match them on reconnect). */
+ * their listening port (we could not match them on reconnect). Also skip when
+ * another connection with the same name exists: server.replicas is not unique
+ * by name, so an old link can outlive the replica's reconnect, and its hold
+ * would carry a stale ack_off for a replica that is already back. */
 void replHoldOnReplicaDisconnect(client *c) {
     if (!server.repl_backlog) return; /* No backlog means no holds. */
     if (!c->repl_data || !c->flag.replica || c->flag.monitor || c->flag.repl_rdbonly) return;
     if (c->repl_data->repl_state != REPLICA_STATE_ONLINE) return;
     if (c->repl_data->repl_ack_off <= 0 || c->repl_data->replica_listening_port == 0) return;
-    replHoldAdd(replicationGetReplicaName(c), server.replid, c->repl_data->repl_ack_off);
+
+    /* replicationGetReplicaName() returns a static buffer, so copy the name
+     * before asking for another replica's. */
+    char name[NET_HOST_PORT_STR_LEN];
+    valkey_strlcpy(name, replicationGetReplicaName(c), sizeof(name));
+    listIter li;
+    listNode *ln;
+    listRewind(server.replicas, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        client *other = listNodeValue(ln);
+        if (other == c || other->flag.repl_rdbonly || other->flag.repl_rdb_channel) continue;
+        if (!strcmp(replicationGetReplicaName(other), name)) return;
+    }
+    replHoldAdd(name, server.replid, c->repl_data->repl_ack_off);
 }
 
 int replHoldExists(const char *name) {

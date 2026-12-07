@@ -47,6 +47,7 @@ start_server {tags {"repl external:skip"} overrides {save {}}} {
     start_server {overrides {save {}}} {
         set replica [srv 0 client]
         set replica_pid [srv 0 pid]
+        set replica_port [srv 0 port]
 
         $replica replicaof $primary_host $primary_port
         wait_replica_online $primary
@@ -106,6 +107,39 @@ start_server {tags {"repl external:skip"} overrides {save {}}} {
             resume_process $replica_pid
             wait_replica_online $primary
             $primary config set catchup-hold-ttl 3600
+        }
+
+        test {No hold while another link with the same name is still connected} {
+            wait_replica_acked $primary
+            assert_equal 0 [status $primary catchup_holds]
+            assert_match {*id=*flags=S*} [$primary client list type replica]
+            regexp {id=([0-9]+)[^\r\n]*flags=S} [$primary client list type replica] -> old_id
+
+            # The replica reconnects before the primary notices the old link
+            # is dead, so both links share one name (ip:listening-port).
+            set rd [valkey_deferring_client -1]
+            $rd replconf listening-port $replica_port
+            assert_equal OK [$rd read]
+            $rd psync [status $primary master_replid] [expr {[status $primary master_repl_offset] + 1}]
+            assert_match {CONTINUE*} [$rd read]
+            assert_equal 2 [status $primary connected_slaves]
+
+            # Freeze the real replica so it cannot reconnect, then free the old
+            # link. A hold would carry the old link's stale ack_off.
+            pause_process $replica_pid
+            assert_equal 1 [$primary client kill id $old_id]
+            wait_for_condition 50 100 {
+                [status $primary connected_slaves] == 1
+            } else {
+                fail "Old replica link was not freed"
+            }
+            assert_equal 0 [status $primary catchup_holds]
+            assert_equal -1 [status $primary catchup_holds_min_offset]
+
+            $rd close
+            resume_process $replica_pid
+            wait_replica_online $primary
+            wait_replica_acked $primary
         }
 
         test {Trimmed offset still gives FULL resync until the suffix file lands} {
