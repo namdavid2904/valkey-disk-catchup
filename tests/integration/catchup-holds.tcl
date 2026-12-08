@@ -1,9 +1,9 @@
-# Disk catch-up (P1): hold table and decide step.
+# Disk catch-up: hold table and decide step.
 #
 # A "hold" is recorded on the primary when an ONLINE replica disconnects, and
 # removed when the replica comes back (MEMORY or FULL), when it expires
 # (catchup-hold-ttl), or when its replication history becomes invalid.
-# Until the suffix file (P2) lands, a PSYNC whose offset was trimmed from the
+# Until the suffix file exists, a PSYNC whose offset was trimmed from the
 # backlog must still end in a FULL resync, exactly like stock Valkey.
 
 # Offset the first replica acknowledged, as reported by the primary.
@@ -92,9 +92,11 @@ start_server {tags {"repl external:skip"} overrides {save {}}} {
             assert_equal 0 [status $primary catchup_holds]
         }
 
-        test {Hold expires after catchup-hold-ttl} {
+        test {Hold expires after catchup-hold-ttl and a trimmed offset needs a FULL resync} {
             $primary config set catchup-hold-ttl 1
+            $primary config set repl-backlog-size 16384
             wait_replica_acked $primary
+            set full_before [status $primary sync_full]
 
             disconnect_paused_replica $primary $replica_pid
             assert_equal 1 [status $primary catchup_holds]
@@ -103,10 +105,29 @@ start_server {tags {"repl external:skip"} overrides {save {}}} {
             } else {
                 fail "Hold did not expire"
             }
+            set val [string repeat x 100]
+            for {set i 0} {$i < 3000} {incr i} { $primary set expired$i $val }
 
             resume_process $replica_pid
+            wait_for_condition 100 100 {
+                [status $primary sync_full] == $full_before + 1
+            } else {
+                fail "Replica did not fully resync"
+            }
             wait_replica_online $primary
             $primary config set catchup-hold-ttl 3600
+            $primary config set repl-backlog-size 10mb
+        }
+
+        test {A slow replica that stays connected gets no hold} {
+            wait_replica_acked $primary
+            pause_process $replica_pid
+            set val [string repeat x 100]
+            for {set i 0} {$i < 3000} {incr i} { $primary set slow$i $val }
+            assert_equal 1 [status $primary connected_slaves]
+            assert_equal 0 [status $primary catchup_holds]
+            resume_process $replica_pid
+            wait_for_ofs_sync $primary $replica
         }
 
         test {No hold while another link with the same name is still connected} {
@@ -214,6 +235,24 @@ start_server {tags {"repl external:skip"} overrides {save {}}} {
 
             wait_for_ofs_sync $primary $replica
             assert_equal [$primary dbsize] [$replica dbsize]
+        }
+
+        test {Unknown replication ID drops the hold and gives a FULL resync} {
+            wait_replica_acked $primary
+            set full_before [status $primary sync_full]
+
+            disconnect_paused_replica $primary $replica_pid
+            assert_equal 1 [status $primary catchup_holds]
+            $primary debug change-repl-id
+            assert_equal 0 [status $primary catchup_holds]
+
+            resume_process $replica_pid
+            wait_for_condition 100 100 {
+                [status $primary sync_full] == $full_before + 1
+            } else {
+                fail "Replica did not fully resync"
+            }
+            wait_replica_online $primary
         }
     }
 }
