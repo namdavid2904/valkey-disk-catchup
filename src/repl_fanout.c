@@ -108,6 +108,7 @@ static void serverDone(uint64_t id, const char *name, long long off) {
     client *c = lookupClientByID(id);
     if (!c) return;
     waitForClientIO(c);
+    c->flag.repl_catchup = 0;
     c->flag.replica = 1;
     c->repl_data->repl_state = REPLICA_STATE_ONLINE;
     replicationCacheReplicaPeerIp(c);
@@ -200,6 +201,8 @@ int catchupFanoutServe(client *c, long long offset) {
     if (catchupFanoutJoin(c->id, replicationGetReplicaName(c), objectGetVal(c->argv[1]), offset, getMonotonicUs()) !=
         C_OK)
         return C_ERR;
+    c->flag.repl_catchup = 1;
+    removeClientFromMemUsageBucket(c, 0);
     return C_OK;
 }
 
@@ -221,6 +224,22 @@ static void markDropped(const char *name) {
     if (listLength(dropped) >= CATCHUP_DROPPED_MAX) listDelNode(dropped, listFirst(dropped));
     listAddNodeTail(dropped, sdsnew(name));
     catchupStats.fallbacks++;
+}
+
+void catchupFanoutMarkDropped(uint64_t id) {
+    if (!groups) return;
+    listIter li;
+    listNode *ln;
+    listRewind(groups, &li);
+    while ((ln = listNext(&li))) {
+        catchupGroup *g = listNodeValue(ln);
+        for (int i = 0; i < g->n; i++) {
+            if (g->ids[i] == id) {
+                markDropped(g->names[i]);
+                return;
+            }
+        }
+    }
 }
 
 /* Closes waiter i and remembers its name, so its reconnect takes a full sync instead of a new group. */
@@ -454,6 +473,35 @@ int catchupFanoutHasWaiter(uint64_t id) {
     return 0;
 }
 
+int catchupFanoutHasName(const char *name) {
+    if (!groups) return 0;
+    listIter li;
+    listNode *ln;
+    listRewind(groups, &li);
+    while ((ln = listNext(&li))) {
+        catchupGroup *g = listNodeValue(ln);
+        for (int i = 0; i < g->n; i++)
+            if (!strcmp(g->names[i], name)) return 1;
+    }
+    return 0;
+}
+
 unsigned long catchupFanoutGroupCount(void) {
     return groups ? listLength(groups) : 0;
+}
+
+size_t catchupFanoutOutputBytes(void) {
+    if (!groups) return 0;
+    size_t total = 0;
+    listIter li;
+    listNode *ln;
+    listRewind(groups, &li);
+    while ((ln = listNext(&li))) {
+        catchupGroup *g = listNodeValue(ln);
+        for (int i = 0; i < g->n; i++) {
+            client *c = lookupClientByID(g->ids[i]);
+            if (c) total += getClientOutputBufferMemoryUsage(c);
+        }
+    }
+    return total;
 }

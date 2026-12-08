@@ -65,9 +65,17 @@ void catchupFanoutReset(void);
 /* Closes every waiter and counts it as a fallback. Call wherever the backlog is freed or the replicas are
  * disconnected: a group left waiting would hand its replicas to a backlog that never held their gap. */
 void catchupFanoutDropAll(void);
+/* Remembers waiter id as dropped, under the name it joined with, so its next PSYNC takes a full sync, and
+ * counts a fallback. For a waiter the server closed on its own, such as for its output buffer limit. Does
+ * nothing if id is not waiting. */
+void catchupFanoutMarkDropped(uint64_t id);
 /* True from the join until the handoff or the close. */
 int catchupFanoutHasWaiter(uint64_t id);
+/* True while a waiter that joined under name is in a group. */
+int catchupFanoutHasName(const char *name);
 /* Groups waiting or sending; 0 means no catch-up is running. */
 unsigned long catchupFanoutGroupCount(void);
+/* Output buffer bytes queued for waiters. Like a replica's, they are left out of maxmemory. */
+size_t catchupFanoutOutputBytes(void);
 
 #endif

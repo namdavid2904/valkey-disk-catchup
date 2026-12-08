@@ -1178,6 +1178,8 @@ typedef struct ClientFlags {
     uint64_t deny_blocking : 1;            /* Indicate that the client should not be blocked. */
     uint64_t repl_rdbonly : 1;             /* This client is a replica that only wants RDB without replication buffer. */
     uint64_t no_evict : 1;                 /* This client is protected against client memory eviction. */
+    uint64_t repl_catchup : 1;             /* Replica catching up from disk before its handoff: its memory and output
+                                            * buffer limit are a replica's and client eviction skips it. */
     uint64_t allow_oom : 1;                /* Client used by RM_Call is allowed to fully execute scripts even when in OOM */
     uint64_t no_touch : 1;                 /* This client will not touch LFU/LRU stats. */
     uint64_t pushing : 1;                  /* This client is pushing notifications. */

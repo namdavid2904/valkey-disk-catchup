@@ -592,6 +592,21 @@ TEST_F(CatchupFanoutTest, AShortBurstAboveTheCapIsWaitedOut) {
     EXPECT_EQ(catchupStats.stalls, 0);
 }
 
+/* The server closed the waiter itself, for its output buffer limit: its next try is a full sync. */
+TEST_F(CatchupFanoutTest, AWaiterClosedForItsOutputLimitGoesFullOnItsNextTry) {
+    server.repl_catchup_delay_ms = 0;
+    suffix_end = 100 + 4 * 1024 * 1024;
+    catchupFanoutJoin(1, nm(1).c_str(), ID_A, 100, 0);
+    catchupFanoutJoin(2, nm(2).c_str(), ID_A, 100, 0);
+    catchupFanoutStep(0);
+    catchupFanoutMarkDropped(2);
+    replicas[2].gone = true;
+    runToEnd(1);
+    EXPECT_EQ(replicas[1].done_at, suffix_end);
+    EXPECT_EQ(catchupStats.fallbacks, 1);
+    EXPECT_EQ(catchupFanoutJoin(3, nm(2).c_str(), ID_A, 100, 2), C_ERR);
+}
+
 /* A name taken again at the handoff can differ, such as "client id #N" once the socket is reset, and miss the hold. */
 TEST_F(CatchupFanoutTest, HandoffUsesTheNameTheReplicaJoinedWith) {
     server.repl_catchup_delay_ms = 0;
@@ -600,6 +615,13 @@ TEST_F(CatchupFanoutTest, HandoffUsesTheNameTheReplicaJoinedWith) {
     runToEnd(1);
     EXPECT_EQ(replicas[1].done_at, suffix_end);
     EXPECT_EQ(replicas[1].done_name, nm(1));
+}
+
+TEST_F(CatchupFanoutTest, MarkingAClientThatIsNotWaitingDoesNothing) {
+    catchupFanoutJoin(1, nm(1).c_str(), ID_A, 100, 0);
+    catchupFanoutMarkDropped(99);
+    EXPECT_EQ(catchupStats.fallbacks, 0);
+    EXPECT_EQ(catchupFanoutJoin(2, nm(1).c_str(), ID_A, 100, 0), C_OK);
 }
 
 /* Runs f with the server log sent to a file and returns what it logged. */
@@ -835,4 +857,32 @@ TEST_F(CatchupFanoutTest, ALoneWaiterFrozenOnAnIdlePrimaryUnderReplTimeoutResume
     runToEnd(t);
     EXPECT_EQ(replicas[1].done_at, suffix_end);
     EXPECT_EQ(catchupStats.fallbacks, 0);
+}
+
+/* The bytes a group reads come after the hold's offset, so the hold must outlive catchup-hold-ttl until the
+ * handoff removes it. */
+TEST_F(CatchupFanoutTest, AHoldIsNotExpiredWhileItsReplicaCatchesUp) {
+    list *saved_holds = server.catchup_holds;
+    time_t saved_ttl = server.catchup_hold_ttl;
+    char saved_replid[CONFIG_RUN_ID_SIZE + 1];
+    memcpy(saved_replid, server.replid, sizeof(saved_replid));
+    server.catchup_holds = listCreate();
+    listSetFreeMethod(server.catchup_holds, zfree);
+    memcpy(server.replid, ID_A, CONFIG_RUN_ID_SIZE + 1);
+    server.catchup_hold_ttl = 1;
+    server.unixtime = 1000;
+    replHoldAdd(nm(1).c_str(), ID_A, 99);
+    replHoldAdd(nm(2).c_str(), ID_A, 99);
+    catchupFanoutJoin(1, nm(1).c_str(), ID_A, 100, 0);
+    server.unixtime = 1010;
+    replHoldsPrune();
+    EXPECT_TRUE(replHoldExists(nm(1).c_str()));
+    EXPECT_FALSE(replHoldExists(nm(2).c_str()));
+    catchupFanoutReset();
+    replHoldsPrune();
+    EXPECT_FALSE(replHoldExists(nm(1).c_str()));
+    listRelease(server.catchup_holds);
+    server.catchup_holds = saved_holds;
+    server.catchup_hold_ttl = saved_ttl;
+    memcpy(server.replid, saved_replid, sizeof(saved_replid));
 }

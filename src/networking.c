@@ -6242,7 +6242,8 @@ int checkClientOutputBufferLimits(client *c) {
     if (used_mem > REPLY_BUFFER_SIZE_UNAUTHENTICATED_CLIENT && authRequired(c) && !clientEverAuthenticated(c))
         return 1;
 
-    class = getClientType(c);
+    /* A replica catching up from disk is limited as a replica, though its gap sits in the reply buffer. */
+    class = c->flag.repl_catchup ? CLIENT_TYPE_REPLICA : getClientType(c);
     /* For the purpose of output buffer limiting, primaries are handled
      * like normal clients. */
     if (class == CLIENT_TYPE_PRIMARY) class = CLIENT_TYPE_NORMAL;
@@ -6312,6 +6313,7 @@ int closeClientOnOutputBufferLimitReached(client *c, int async) {
         return 0;
     if (checkClientOutputBufferLimits(c)) {
         sds client = catClientInfoString(sdsempty(), c, server.hide_user_data_from_log);
+        if (c->flag.repl_catchup) catchupFanoutMarkDropped(c->id);
         /* Remove RDB connection protection on COB overrun */
 
         if (async || c->flag.protected_rdb_channel) {
