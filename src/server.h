@@ -1265,6 +1265,8 @@ typedef struct ClientReplicationData {
     size_t ref_block_pos;                /* Access position of referenced buffer block,
                                            i.e. the next offset to send. */
     sds replica_nodeid;                  /* Node id in cluster mode. */
+    /* Socket peer IP, cached when the replica goes ONLINE. */
+    char replica_peer_ip[NET_IP_STR_LEN];
 } ClientReplicationData;
 
 typedef struct ClientModuleData {

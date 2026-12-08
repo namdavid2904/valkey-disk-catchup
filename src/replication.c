@@ -87,11 +87,13 @@ ConnectionType *connTypeOfReplication(void) {
 char *replicationGetReplicaName(client *c) {
     static char buf[NET_HOST_PORT_STR_LEN];
     char ip[NET_IP_STR_LEN];
+    char *addr = c->repl_data->replica_addr;
 
     ip[0] = '\0';
     buf[0] = '\0';
-    if (c->repl_data->replica_addr || connAddrPeerName(c->conn, ip, sizeof(ip), NULL) != -1) {
-        char *addr = c->repl_data->replica_addr ? c->repl_data->replica_addr : ip;
+    if (!addr && c->repl_data->replica_peer_ip[0]) addr = c->repl_data->replica_peer_ip;
+    if (!addr && connAddrPeerName(c->conn, ip, sizeof(ip), NULL) != -1) addr = ip;
+    if (addr) {
         if (c->repl_data->replica_listening_port)
             formatAddr(buf, sizeof(buf), addr, c->repl_data->replica_listening_port);
         else
@@ -100,6 +102,16 @@ char *replicationGetReplicaName(client *c) {
         snprintf(buf, sizeof(buf), "client id #%llu", (unsigned long long)c->id);
     }
     return buf;
+}
+
+/* Cache the replica's socket peer IP. After a TCP reset getpeername() fails,
+ * so replicationGetReplicaName() needs it to still name the replica when it
+ * disconnects. */
+static void replicationCacheReplicaPeerIp(client *c) {
+    char *ip = c->repl_data->replica_peer_ip;
+
+    if (ip[0]) return;
+    if (connAddrPeerName(c->conn, ip, sizeof(c->repl_data->replica_peer_ip), NULL) == -1) ip[0] = '\0';
 }
 
 /* Plain unlink() can block for quite some time in order to actually apply
@@ -148,8 +160,11 @@ int bg_unlink(const char *filename) {
  *
  * Hold identity (the "name"), shared with the suffix code (P2):
  * - It is replicationGetReplicaName(c): the address from REPLCONF ip-address
- *   if the replica sent one, else the socket peer IP, then ":" and the port
- *   from REPLCONF listening-port. It must be computed while c->conn is open.
+ *   if the replica sent one, else the socket peer IP cached when it went
+ *   ONLINE, else the live socket peer IP, then ":" and the port from REPLCONF
+ *   listening-port. The cache keeps the name stable after a TCP reset, when
+ *   getpeername() fails. A replica with no address at all ("client id #N")
+ *   gets no hold.
  * - A replica that never sent REPLCONF listening-port (port 0, e.g.
  *   valkey-cli --replica) gets no hold, since we could not match it on
  *   reconnect. It simply behaves like stock Valkey.
@@ -208,6 +223,7 @@ void replHoldOnReplicaDisconnect(client *c) {
      * before asking for another replica's. */
     char name[NET_HOST_PORT_STR_LEN];
     valkey_strlcpy(name, replicationGetReplicaName(c), sizeof(name));
+    if (!strncmp(name, "client id #", 11)) return; /* No address, could never match on reconnect. */
     listIter li;
     listNode *ln;
     listRewind(server.replicas, &li);
@@ -1189,6 +1205,7 @@ int primaryTryPartialResynchronization(client *c, long long psync_offset) {
         removeReplicaFromPsyncWait(c);
     } else {
         c->repl_data->repl_state = REPLICA_STATE_ONLINE;
+        replicationCacheReplicaPeerIp(c);
     }
     c->repl_data->repl_ack_time = server.unixtime;
     c->repl_data->repl_start_cmd_stream_on_ack = 0;
@@ -1863,6 +1880,7 @@ int replicaPutOnline(client *replica) {
         return 0;
     }
     replica->repl_data->repl_state = REPLICA_STATE_ONLINE;
+    replicationCacheReplicaPeerIp(replica);
     replica->repl_data->repl_ack_time = server.unixtime; /* Prevent false timeout. */
 
     refreshGoodReplicasCount();
