@@ -41,6 +41,7 @@
 #include "connection.h"
 #include "module.h"
 #include "cluster_migrateslots.h"
+#include "repl_fanout.h"
 
 #include <memory.h>
 #include <sys/time.h>
@@ -107,7 +108,7 @@ char *replicationGetReplicaName(client *c) {
 /* Cache the replica's socket peer IP. After a TCP reset getpeername() fails,
  * so replicationGetReplicaName() needs it to still name the replica when it
  * disconnects. */
-static void replicationCacheReplicaPeerIp(client *c) {
+void replicationCacheReplicaPeerIp(client *c) {
     char *ip = c->repl_data->replica_peer_ip;
 
     if (ip[0]) return;
@@ -405,6 +406,7 @@ void freeReplicationBacklog(void) {
     resetReplicationBuffer();
     zfree(server.repl_backlog);
     server.repl_backlog = NULL;
+    catchupFanoutDropAll();
 }
 
 /* To make search offset from replication buffer blocks quickly

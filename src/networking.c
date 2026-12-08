@@ -40,6 +40,7 @@
 #include "module.h"
 #include "connection.h"
 #include "zmalloc.h"
+#include "repl_fanout.h"
 #include <strings.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
@@ -2000,6 +2001,7 @@ void disconnectReplicas(void) {
         replica->flag.protected_rdb_channel = 0;
         freeClient(replica);
     }
+    catchupFanoutDropAll();
 }
 
 /* Remove the specified client from global lists where the client could
