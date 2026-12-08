@@ -64,6 +64,7 @@ than the dataset size. Add `PRIMARY_ARGS="--rdbcompression no"` for the
 worst case. Full syncs also wait the default 5 s `repl-diskless-sync-delay`
 unless `PRIMARY_ARGS` sets it. Compare against both: the default, and
 `PRIMARY_ARGS="--repl-diskless-sync-delay 0"` for a full sync with no wait.
+`results-stock.md` has the two side by side.
 
 A single-replica `gap` run compares `repl_out_bytes` and `recovery_ms` against
 `gap_bytes` as the gap grows past 10 MiB. The write-rate sweep runs `gap` at
@@ -113,6 +114,8 @@ Cases where disk catch-up should not help, and should then behave like stock:
 | gap still inside the backlog | `gap 5` with the default 10 MiB backlog | MEMORY: `partial_syncs` = replicas, `disk_bytes_read` 0, same time as stock |
 | gap past the disk cap | `gap` larger than the suffix cap | FULL: same bytes and time as stock |
 | one replica, no others to share with | `gap 50 1` | one group, `catchup_waiters_coalesced` 0, no gain from sharing |
+
+Stock results on one laptop are in `results-stock.md`.
 
 `test-bench.sh` checks the script itself: that every file this README names
 exists, that every column of the `gap` row is described above, that
