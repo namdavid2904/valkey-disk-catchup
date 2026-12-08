@@ -146,7 +146,7 @@ int bg_unlink(const char *filename) {
  *
  * When an ONLINE replica disconnects we record a "hold": its name
  * (ip:listening-port), the replication ID it was following and the last offset
- * it acknowledged. While at least one hold exists, the suffix file (P2) keeps
+ * it acknowledged. While at least one hold exists, the suffix file keeps
  * the bytes from replHoldsMinOffset() onwards after the in-memory backlog
  * trims them. No holds means nothing needs to be spilled.
  *
@@ -158,7 +158,7 @@ int bg_unlink(const char *filename) {
  * the backlog is gone we can never serve them (the replication ID may stay the
  * same, e.g. in replicationAttachToNewPrimary()).
  *
- * Hold identity (the "name"), shared with the suffix code (P2):
+ * Hold identity (the "name"), shared with the suffix code:
  * - It is replicationGetReplicaName(c): the address from REPLCONF ip-address
  *   if the replica sent one, else the socket peer IP cached when it went
  *   ONLINE, else the live socket peer IP, then ":" and the port from REPLCONF
@@ -272,7 +272,7 @@ void replHoldsClear(void) {
     if (server.catchup_holds) listEmpty(server.catchup_holds);
 }
 
-/* For the suffix file (P2): the lowest offset any disconnected replica will
+/* For the suffix file: the lowest offset any disconnected replica will
  * still ask for, or -1 if there are no holds (nothing to spill). */
 long long replHoldsMinOffset(void) {
     if (!server.catchup_holds) return -1;
@@ -288,7 +288,7 @@ long long replHoldsMinOffset(void) {
     return min;
 }
 
-/* Called by the suffix file (P2) when it no longer holds bytes before
+/* Called by the suffix file when it no longer holds bytes before
  * new_base. Replicas that need older bytes can only get a FULL resync now. */
 void replHoldsSuffixBaseMoved(long long new_base) {
     if (!server.catchup_holds) return;
@@ -311,9 +311,9 @@ void replHoldsSuffixBaseMoved(long long new_base) {
  *   too_old:     the backlog exists and already trimmed the offset. Only this
  *                case may use disk or a sibling. No backlog, or an offset
  *                ahead of ours, is always FULL.
- *   in_suffix:   the suffix file covers the offset (P2) and we have a hold
+ *   in_suffix:   the suffix file covers the offset and we have a hold
  *                for this replica.
- *   sibling_has: a sibling replica covers the offset (P3). */
+ *   sibling_has: a sibling replica covers the offset. */
 catchupDecision catchupDecide(int history_ok, int in_ring, int too_old, int in_suffix, int sibling_has) {
     if (!history_ok) return CATCHUP_FULL;
     if (in_ring) return CATCHUP_MEMORY;
@@ -333,28 +333,28 @@ const char *catchupDecisionName(catchupDecision d) {
     return "unknown";
 }
 
-/* Stubs until the suffix file (P2) and sibling redirect (P3) land. They
+/* Stubs until the suffix file and sibling redirect exist. They
  * report "not available", so every PSYNC behaves exactly like stock Valkey. */
 int replSuffixHasRange(long long offset) {
     UNUSED(offset);
-    return 0; /* P2 replaces. */
+    return 0;
 }
 
 int replSuffixServe(client *c, long long offset) {
     UNUSED(c);
     UNUSED(offset);
-    return C_ERR; /* P2 replaces. */
+    return C_ERR;
 }
 
 int catchupSiblingHasRange(long long offset) {
     UNUSED(offset);
-    return 0; /* P3 replaces. */
+    return 0;
 }
 
 int catchupRedirectServe(client *c, long long offset) {
     UNUSED(c);
     UNUSED(offset);
-    return C_ERR; /* P3 replaces. */
+    return C_ERR;
 }
 
 /* ---------------------------------- PRIMARY -------------------------------- */
@@ -1180,13 +1180,11 @@ int primaryTryPartialResynchronization(client *c, long long psync_offset) {
             serverLog(LL_NOTICE, "Catch-up decision for replica %s: %s", replicationGetReplicaName(c),
                       catchupDecisionName(decision));
         }
-        /* On DISK the hold is kept, so the file is not trimmed under the
-         * reader. The DISK handoff removes it. */
+        /* Both keep the hold. On DISK the handoff removes it, so the file is not
+         * trimmed under the reader. A redirected replica sends PSYNC to us again
+         * for the rest of the stream. */
         if (decision == CATCHUP_DISK && replSuffixServe(c, psync_offset) == C_OK) return C_OK;
-        if (decision == CATCHUP_REDIRECT && catchupRedirectServe(c, psync_offset) == C_OK) {
-            replHoldRemove(replicationGetReplicaName(c));
-            return C_OK;
-        }
+        if (decision == CATCHUP_REDIRECT && catchupRedirectServe(c, psync_offset) == C_OK) return C_OK;
         goto need_full_resync;
     }
 
