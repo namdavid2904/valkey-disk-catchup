@@ -2828,6 +2828,7 @@ void resetServerStats(void) {
     server.stat_active_time = 0;
     server.el_iteration_active = false;
     lazyfreeResetStats();
+    memset(&catchupStats, 0, sizeof(catchupStats));
 }
 
 /* Make the thread killable at any time, so that kill threads functions
@@ -6629,6 +6630,15 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 replica_id++;
             }
         }
+        info = sdscatprintf(info,
+                            FMTARGS(
+                                "catchup_groups_in_progress:%lu\r\n", catchupFanoutGroupCount(),
+                                "catchup_disk_bytes_read:%lld\r\n", catchupStats.disk_bytes_read,
+                                "catchup_bytes_sent:%lld\r\n", catchupStats.bytes_sent,
+                                "catchup_shared_reads:%lld\r\n", catchupStats.groups,
+                                "catchup_waiters_coalesced:%lld\r\n", catchupStats.waiters_coalesced,
+                                "catchup_fallbacks:%lld\r\n", catchupStats.fallbacks,
+                                "catchup_stalls:%lld\r\n", catchupStats.stalls));
         info = sdscatprintf(
             info,
             FMTARGS(
