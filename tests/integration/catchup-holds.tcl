@@ -142,6 +142,46 @@ start_server {tags {"repl external:skip"} overrides {save {}}} {
             wait_replica_acked $primary
         }
 
+        test {Hold is cleared on reconnect after an abrupt disconnect} {
+            # A second, hand-driven replica that only we can disconnect.
+            set rd [valkey_deferring_client -1]
+            $rd replconf listening-port 1
+            assert_equal OK [$rd read]
+            $rd psync [status $primary master_replid] [expr {[status $primary master_repl_offset] + 1}]
+            assert_match {CONTINUE*} [$rd read]
+            $rd replconf ack [status $primary master_repl_offset]
+            wait_for_condition 50 100 {
+                [regexp {port=1,state=online,offset=[1-9]} [$primary info replication]]
+            } else {
+                fail "ACK was not registered"
+            }
+
+            # Closing with unread data sends a TCP reset, after which the
+            # primary can no longer ask the socket for the peer address.
+            $primary set abrupt value
+            after 100
+            $rd close
+            wait_for_condition 50 100 {
+                [status $primary connected_slaves] == 1
+            } else {
+                fail "Replica link was not freed"
+            }
+            assert_equal 1 [status $primary catchup_holds]
+
+            set rd [valkey_deferring_client -1]
+            $rd replconf listening-port 1
+            assert_equal OK [$rd read]
+            $rd psync [status $primary master_replid] [expr {[status $primary master_repl_offset] + 1}]
+            assert_match {CONTINUE*} [$rd read]
+            assert_equal 0 [status $primary catchup_holds]
+            $rd close
+            wait_for_condition 50 100 {
+                [status $primary connected_slaves] == 1
+            } else {
+                fail "Replica link was not freed"
+            }
+        }
+
         test {Trimmed offset still gives FULL resync until the suffix file lands} {
             $primary config set repl-backlog-size 16384
             wait_replica_acked $primary
