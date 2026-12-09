@@ -212,24 +212,27 @@ TEST_F(ReplSuffixTest, CapEvictOldestPrefix) {
     replSuffixShutdown();
     replSuffixInit();
 
-    ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 0, "0123456789", 10));
-    ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 10, "abcdefghij", 10));
-    ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 20, "KLMNOPQRST", 10));
+    const char *all = "0123456789abcdefghijKLMNOPQRST";
+    ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 0, all, 10));
+    ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 10, all + 10, 10));
+    ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 20, all + 20, 10));
     EXPECT_EQ(30, replSuffixLength());
 
-    /* Shrink visible history by needing free space under a tiny cap. */
+    /* Shrink visible history by needing free space under a tiny cap.
+     * over = 30 - 12 = 18 → new_base 18, keep "ijKLMNOPQRST". */
     server.repl_suffix_max_bytes = 12;
     long long new_base = replSuffixEvictOldest(0);
-    EXPECT_GT(new_base, 0);
-    EXPECT_LE(replSuffixLength(), 12);
+    EXPECT_EQ(18, new_base);
+    EXPECT_EQ(12, replSuffixLength());
     EXPECT_EQ(new_base, replSuffixBaseOffset());
     EXPECT_FALSE(replSuffixContains(ID_A, 0));
     EXPECT_TRUE(replSuffixContains(ID_A, new_base));
 
     char buf[16];
     memset(buf, 0, sizeof(buf));
-    long long n = replSuffixRead(ID_A, new_base, buf, sizeof(buf) - 1);
-    EXPECT_GT(n, 0);
+    EXPECT_EQ(12, replSuffixRead(ID_A, new_base, buf, sizeof(buf) - 1));
+    EXPECT_STREQ("ijKLMNOPQRST", buf);
+    EXPECT_EQ(0, memcmp(buf, all + new_base, 12));
 }
 
 TEST_F(ReplSuffixTest, PinBlocksEvictionPastFloor) {
