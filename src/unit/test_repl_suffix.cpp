@@ -171,16 +171,21 @@ TEST_F(ReplSuffixTest, GapInvalidatesInflightSpill) {
     EXPECT_EQ(4u, replSuffixSpillPending());
     EXPECT_EQ(0, replSuffixLength()); /* not committed yet */
 
-    struct stat st_before;
-    ASSERT_EQ(0, stat(pathFor(ID_A).c_str(), &st_before));
+    /* Hold the old inode open so unlink+create cannot recycle its number
+     * (common on Linux and what broke this assert on 32-bit CI). */
+    int hold_fd = open(pathFor(ID_A).c_str(), O_RDONLY);
+    ASSERT_GE(hold_fd, 0);
+    struct stat st_old;
+    ASSERT_EQ(0, fstat(hold_fd, &st_old));
 
     /* Gap: empty-current invalidates the pending chunk, then queues new bytes. */
     ASSERT_EQ(C_OK, replSuffixSpill(ID_A, 20, "xxxx", 4));
     EXPECT_EQ(20, replSuffixBaseOffset());
 
-    struct stat st_after;
-    ASSERT_EQ(0, stat(pathFor(ID_A).c_str(), &st_after));
-    EXPECT_TRUE(st_before.st_ino != st_after.st_ino || st_before.st_dev != st_after.st_dev);
+    struct stat st_new;
+    ASSERT_EQ(0, stat(pathFor(ID_A).c_str(), &st_new));
+    EXPECT_TRUE(st_old.st_ino != st_new.st_ino || st_old.st_dev != st_new.st_dev);
+    close(hold_fd);
 
     replSuffixSpillCompleteDeferredForTest();
     replSuffixSpillPoll();
