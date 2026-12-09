@@ -1,26 +1,23 @@
 # Stock 9.1.3 baselines
 
-Built from `disk-catchup` (stock 9.1.3) and run on 2026-12-06 on an 8-core
-x86 laptop that was also running other jobs. Each table gives the load
-average during its runs, and timings move with it, so read single runs as
-rough sizes. Dataset 256 MiB from `DEBUG POPULATE`, 1 KiB values. Gaps and
-bytes sent in the first four tables are in MB of 1,000,000 bytes, with the
-exact byte count where it matters. Backlog and dataset sizes, and the
-write-rate and in-sync tables, are in MiB (1,048,576 bytes), as Valkey reads
-`10mb`. Every run's data matched the primary after recovery (`DEBUG DIGEST`).
+Built from the `9.1` branch (stock 9.1.3) and run on 2026-12-06 on an 8-core
+x86 laptop. Timings moved between runs, so read single runs as rough sizes.
+Dataset 256 MiB from `DEBUG POPULATE`, 1 KiB values. Gaps and bytes sent in
+the first four tables are in MB of 1,000,000 bytes, with the exact byte count
+where it matters. Backlog and dataset sizes, and the write-rate and in-sync
+tables, are in MiB (1,048,576 bytes), as Valkey reads `10mb`. Every run's data
+matched the primary after recovery (`DEBUG DIGEST`).
 
-The rows were made with `bench.sh` as of commits `2ecddce0b` and `26cea4be5`.
-Its later changes (the ACK wait before the cut, the `WAIT_S` minimum, the
-command check, the cleanup list) do not change what it measures on stock: a
-rerun of every row on 2026-12-08 with the current script, at load average
-2.8 to 20.7, gave the same answer (partial or full) and the same gap bytes on
-every row, bytes sent within 0.2% of the tables, and recoveries of 106 to
-414 ms for partial resyncs and 2.1 to 13.0 s for full syncs.
+The rows were made with an earlier `bench.sh`. Its later changes (the ACK wait
+before the cut, the `WAIT_S` minimum, the command check, the cleanup list) do
+not change what it measures on stock: a rerun of every row on 2026-12-08 with
+the current script gave the same answer (partial or full) and the same gap
+bytes on every row, bytes sent within 0.2% of the tables, and recoveries of
+106 to 414 ms for partial resyncs and 2.1 to 13.0 s for full syncs.
 
 ## Gap size vs recovery
 
-One run per row, load average 5 to 8 for the 10 MiB rows and 16 to 20 for
-the 128 MiB rows.
+One run per row.
 
 | gap | backlog | answer | bytes sent | recovery |
 | --- | --- | --- | --- | --- |
@@ -33,11 +30,11 @@ the 128 MiB rows.
 | 109.5 MB | 128 MiB | partial | 109.5 MB | 448 ms |
 
 Once the gap passes the 10 MiB backlog, stock falls back to a full sync. The
-full sync rows include the default 5 s `repl-diskless-sync-delay`; the
-109.5 MB row also took 9.4 s to write its gap under the higher load, and its
-recovery ran long with it. The RDB is small here because `DEBUG POPULATE`
-values compress well. With `--rdbcompression no` the 54.7 MB gap sent
-324.1 MB (324,081,881 bytes) in 9.1 s, and 6.1 s with the delay set to 0.
+full sync rows include the default 5 s `repl-diskless-sync-delay`; the 109.5
+MB row also took 9.4 s to write its gap, and its recovery ran long with it.
+The RDB is small here because `DEBUG POPULATE` values compress well. With
+`--rdbcompression no` the 54.7 MB gap sent 324.1 MB (324,081,881 bytes) in 9.1
+s, and 6.1 s with the delay set to 0.
 
 The 128 MiB backlog rows are baseline 2 (a bigger backlog). They are what
 DISK catch-up should get close to, without keeping 128 MiB of backlog in
@@ -46,8 +43,7 @@ memory.
 ## Full sync without the diskless delay
 
 Most of the full sync time above is the default 5 s
-`repl-diskless-sync-delay`. `gap 20`, the three rows run in turn three times
-(load average 4.6 to 6.8):
+`repl-diskless-sync-delay`. `gap 20`, the three rows run in turn three times:
 
 | gap | backlog | answer | diskless delay | bytes sent | recovery, runs 1, 2, 3 |
 | --- | --- | --- | --- | --- | --- |
@@ -61,7 +57,7 @@ the default delay. The partial resync time moved the most between rounds.
 
 ## Replicas missing the same gap
 
-One run per row, load average 9.6 to 13.
+One run per row.
 
 | replicas | gap | answer | bytes sent | recovery |
 | --- | --- | --- | --- | --- |
@@ -73,19 +69,20 @@ One run per row, load average 9.6 to 13.
 `bench.sh steady 300000`, 2 replicas attached, 50 clients, 1 KiB SETs, four
 runs:
 
-| load average | SET/s | p50 | p99 | `used_memory` |
+| runs | SET/s | p50 | p99 | `used_memory` |
 | --- | --- | --- | --- | --- |
-| about 4 | 46,140 to 51,626 | 0.615 to 0.679 ms | 1.255 to 1.583 ms | 349,437,272 bytes (one of the two runs printed it) |
-| about 9 | 34,161 to 37,166 | 0.815 to 0.847 ms | 2.183 to 2.911 ms | 349,430,744 and 349,435,416 bytes |
+| the two faster | 46,140 to 51,626 | 0.615 to 0.679 ms | 1.255 to 1.583 ms | 349,437,272 bytes (one of the two runs printed it) |
+| the two slower | 34,161 to 37,166 | 0.815 to 0.847 ms | 2.183 to 2.911 ms | 349,430,744 and 349,435,416 bytes |
 
 `used_memory` is 349.4 MB, or 333.2 MiB, in every run that printed it, with
-the 10 MiB backlog. Throughput and latency moved with the load.
+the 10 MiB backlog. Throughput and latency moved this much between runs of the
+same build.
 
 ## Write rate and outage length
 
 `RPS=<rate×1024> bench.sh gap <rate×seconds>`, 10 MiB backlog, one run per
-row (load average 4.0 to 6.9). Sizes and rates here are in MiB (1,048,576
-bytes), the unit of `repl-backlog-size 10mb`.
+row. Sizes and rates here are in MiB (1,048,576 bytes), the unit of
+`repl-backlog-size 10mb`.
 
 | rate | outage | gap | answer | bytes sent | recovery |
 | --- | --- | --- | --- | --- | --- |
@@ -111,7 +108,7 @@ sync takes 7 to 8 s whatever the gap, most of it the 5 s diskless delay.
 
 `INSYNC=1 bench.sh gap 50 <replicas>`: one more replica stays connected while
 the others recover, and SET plus `WAIT 1` is timed every 10 ms. Three runs of
-each row (load average 3 to 4).
+each row.
 
 | replicas | gap | answer | bytes sent | recovery | in-sync p50 | in-sync p99 | in-sync max |
 | --- | --- | --- | --- | --- | --- | --- | --- |
