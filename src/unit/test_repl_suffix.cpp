@@ -1,0 +1,286 @@
+/*
+ * Copyright (c) Valkey Contributors
+ * All rights reserved.
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+#include "generated_wrappers.hpp"
+
+#include <cstdio>
+#include <cstring>
+#include <fcntl.h>
+#include <string>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <vector>
+
+extern "C" {
+#include "repl_suffix.h"
+#include "server.h"
+#include "util.h"
+}
+
+static const char *ID_A = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+static const char *ID_B = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+class ReplSuffixTest : public ::testing::Test {
+  protected:
+    char tmpdir[256];
+    char *saved_dir;
+    long long saved_max;
+    char saved_replid[CONFIG_RUN_ID_SIZE + 1];
+    char saved_replid2[CONFIG_RUN_ID_SIZE + 1];
+    long long saved_second_off;
+
+    void SetUp() override {
+        saved_dir = server.repl_suffix_dir;
+        saved_max = server.repl_suffix_max_bytes;
+        memcpy(saved_replid, server.replid, CONFIG_RUN_ID_SIZE + 1);
+        memcpy(saved_replid2, server.replid2, CONFIG_RUN_ID_SIZE + 1);
+        saved_second_off = server.second_replid_offset;
+
+        snprintf(tmpdir, sizeof(tmpdir), "/tmp/repl-suffix-test-%d", (int)getpid());
+        ASSERT_EQ(0, mkdir(tmpdir, 0755));
+
+        server.repl_suffix_dir = tmpdir;
+        server.repl_suffix_max_bytes = 1024 * 1024; /* 1 MiB */
+        memcpy(server.replid, ID_A, CONFIG_RUN_ID_SIZE + 1);
+        memset(server.replid2, '0', CONFIG_RUN_ID_SIZE);
+        server.replid2[CONFIG_RUN_ID_SIZE] = '\0';
+        server.second_replid_offset = -1;
+
+        replSuffixShutdown();
+        replSuffixInit();
+    }
+
+    void TearDown() override {
+        replSuffixDrop();
+        replSuffixShutdown();
+
+        dirRemove(tmpdir);
+
+        server.repl_suffix_dir = saved_dir;
+        server.repl_suffix_max_bytes = saved_max;
+        memcpy(server.replid, saved_replid, CONFIG_RUN_ID_SIZE + 1);
+        memcpy(server.replid2, saved_replid2, CONFIG_RUN_ID_SIZE + 1);
+        server.second_replid_offset = saved_second_off;
+    }
+
+    std::string pathFor(const char *replid) {
+        return std::string(tmpdir) + "/suffix-" + replid + ".dat";
+    }
+};
+
+TEST_F(ReplSuffixTest, DisabledMeansEmpty) {
+    server.repl_suffix_max_bytes = 0;
+    replSuffixShutdown();
+    replSuffixInit();
+
+    EXPECT_EQ(0, replSuffixContains(ID_A, 0));
+    EXPECT_EQ(-1, replSuffixRead(ID_A, 0, nullptr, 1));
+    EXPECT_EQ(C_ERR, replSuffixAppend(ID_A, 100, "x", 1));
+    EXPECT_EQ(-1, replSuffixBaseOffset());
+    EXPECT_EQ(0, replSuffixLength());
+    EXPECT_EQ(0, replSuffixIsBroken());
+}
+
+TEST_F(ReplSuffixTest, AppendContainsAndRead) {
+    const char *payload = "hello-replication-stream-bytes";
+    size_t len = strlen(payload);
+    long long base = 1000;
+
+    ASSERT_EQ(C_OK, replSuffixAppend(ID_A, base, payload, len));
+    EXPECT_EQ(base, replSuffixBaseOffset());
+    EXPECT_EQ((long long)len, replSuffixLength());
+    EXPECT_TRUE(replSuffixContains(ID_A, base));
+    EXPECT_TRUE(replSuffixContains(ID_A, base + (long long)len - 1));
+    EXPECT_FALSE(replSuffixContains(ID_A, base - 1));
+    EXPECT_FALSE(replSuffixContains(ID_A, base + (long long)len));
+    EXPECT_FALSE(replSuffixContains(ID_B, base));
+
+    char buf[64];
+    memset(buf, 0, sizeof(buf));
+    EXPECT_EQ((long long)len, replSuffixRead(ID_A, base, buf, sizeof(buf)));
+    EXPECT_STREQ(payload, buf);
+
+    /* Read a middle slice. */
+    memset(buf, 0, sizeof(buf));
+    EXPECT_EQ(5, replSuffixRead(ID_A, base + 6, buf, 5));
+    EXPECT_EQ(0, memcmp(buf, payload + 6, 5));
+
+    /* At end → 0 (caller may attach to backlog). */
+    EXPECT_EQ(0, replSuffixRead(ID_A, base + (long long)len, buf, 8));
+    /* Before base → -1. */
+    EXPECT_EQ(-1, replSuffixRead(ID_A, base - 1, buf, 8));
+}
+
+TEST_F(ReplSuffixTest, ContiguousAppendOnly) {
+    ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 10, "abcd", 4));
+    /* Gap */
+    EXPECT_EQ(C_ERR, replSuffixAppend(ID_A, 20, "xxxx", 4));
+    /* Overlap / rewind */
+    EXPECT_EQ(C_ERR, replSuffixAppend(ID_A, 10, "xxxx", 4));
+    /* Contiguous OK */
+    ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 14, "efgh", 4));
+    EXPECT_EQ(8, replSuffixLength());
+
+    char buf[16];
+    memset(buf, 0, sizeof(buf));
+    EXPECT_EQ(8, replSuffixRead(ID_A, 10, buf, sizeof(buf)));
+    EXPECT_STREQ("abcdefgh", buf);
+}
+
+TEST_F(ReplSuffixTest, TornFileUnlinkedOnOpen) {
+    ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 50, "payload-data", 12));
+    std::string path = pathFor(ID_A);
+    replSuffixShutdown();
+
+    /* Truncate to a torn size (header claims more than file has). */
+    ASSERT_EQ(0, truncate(path.c_str(), 40));
+
+    replSuffixInit();
+    EXPECT_FALSE(replSuffixContains(ID_A, 50));
+    EXPECT_EQ(-1, replSuffixBaseOffset());
+    EXPECT_NE(0, access(path.c_str(), F_OK)); /* torn file was unlinked */
+}
+
+TEST_F(ReplSuffixTest, BadMagicUnlinkedOnOpen) {
+    ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 1, "xyz", 3));
+    std::string path = pathFor(ID_A);
+    replSuffixShutdown();
+
+    int fd = open(path.c_str(), O_RDWR);
+    ASSERT_GE(fd, 0);
+    uint32_t bad = 0xdeadbeef;
+    ASSERT_EQ(4, pwrite(fd, &bad, 4, 0));
+    close(fd);
+
+    replSuffixInit();
+    EXPECT_FALSE(replSuffixContains(ID_A, 1));
+    EXPECT_NE(0, access(path.c_str(), F_OK));
+}
+
+TEST_F(ReplSuffixTest, CommittedLengthSurvivesReopen) {
+    const char *p1 = "first-chunk-aaaa";
+    const char *p2 = "second-chunk-bbb";
+    ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 200, p1, strlen(p1)));
+    ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 200 + (long long)strlen(p1), p2, strlen(p2)));
+    long long len = replSuffixLength();
+    long long base = replSuffixBaseOffset();
+    replSuffixShutdown();
+
+    replSuffixInit();
+    EXPECT_EQ(base, replSuffixBaseOffset());
+    EXPECT_EQ(len, replSuffixLength());
+    EXPECT_TRUE(replSuffixContains(ID_A, base));
+
+    std::string want = std::string(p1) + p2;
+    std::vector<char> buf(want.size() + 1);
+    EXPECT_EQ((long long)want.size(), replSuffixRead(ID_A, base, buf.data(), want.size()));
+    buf[want.size()] = '\0';
+    EXPECT_EQ(want, std::string(buf.data()));
+}
+
+TEST_F(ReplSuffixTest, IndexIntervalSeek) {
+    /* Append more than one 64 KiB interval and read across the boundary. */
+    const size_t chunk = 32 * 1024;
+    std::vector<char> a(chunk, 'A');
+    std::vector<char> b(chunk, 'B');
+    std::vector<char> c(chunk, 'C');
+
+    long long off = 0;
+    ASSERT_EQ(C_OK, replSuffixAppend(ID_A, off, a.data(), a.size()));
+    off += chunk;
+    ASSERT_EQ(C_OK, replSuffixAppend(ID_A, off, b.data(), b.size()));
+    off += chunk;
+    ASSERT_EQ(C_OK, replSuffixAppend(ID_A, off, c.data(), c.size()));
+
+    char probe[8];
+    /* Just before 64 KiB boundary (still in A/B). */
+    EXPECT_EQ(4, replSuffixRead(ID_A, 64 * 1024 - 2, probe, 4));
+    EXPECT_EQ('B', probe[0]);
+    EXPECT_EQ('B', probe[1]);
+    EXPECT_EQ('C', probe[2]);
+    EXPECT_EQ('C', probe[3]);
+
+    EXPECT_EQ(4, replSuffixRead(ID_A, 64 * 1024, probe, 4));
+    EXPECT_EQ(0, memcmp(probe, "CCCC", 4));
+}
+
+TEST_F(ReplSuffixTest, CapEvictOldestPrefix) {
+    server.repl_suffix_max_bytes = 100;
+    replSuffixShutdown();
+    replSuffixInit();
+
+    ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 0, "0123456789", 10));
+    ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 10, "abcdefghij", 10));
+    ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 20, "KLMNOPQRST", 10));
+    EXPECT_EQ(30, replSuffixLength());
+
+    /* Shrink visible history by needing free space under a tiny cap. */
+    server.repl_suffix_max_bytes = 12;
+    long long new_base = replSuffixEvictOldest(0);
+    EXPECT_GT(new_base, 0);
+    EXPECT_LE(replSuffixLength(), 12);
+    EXPECT_EQ(new_base, replSuffixBaseOffset());
+    EXPECT_FALSE(replSuffixContains(ID_A, 0));
+    EXPECT_TRUE(replSuffixContains(ID_A, new_base));
+
+    char buf[16];
+    memset(buf, 0, sizeof(buf));
+    long long n = replSuffixRead(ID_A, new_base, buf, sizeof(buf) - 1);
+    EXPECT_GT(n, 0);
+}
+
+TEST_F(ReplSuffixTest, PinBlocksEvictionPastFloor) {
+    server.repl_suffix_max_bytes = 20;
+    replSuffixShutdown();
+    replSuffixInit();
+
+    ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 0, "0123456789abcdefghij", 20));
+    replSuffixPinMin(5);
+
+    server.repl_suffix_max_bytes = 5;
+    long long new_base = replSuffixEvictOldest(0);
+    EXPECT_EQ(5, new_base);
+    EXPECT_EQ(5, replSuffixBaseOffset());
+    EXPECT_EQ(15, replSuffixLength());
+
+    /* Still over cap while pinned; unpin then evict. */
+    replSuffixUnpin(5);
+    new_base = replSuffixEvictOldest(0);
+    EXPECT_EQ(15, new_base);
+    EXPECT_LE(replSuffixLength(), 5);
+}
+
+TEST_F(ReplSuffixTest, DropClearsFiles) {
+    ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 7, "data", 4));
+    std::string path = pathFor(ID_A);
+    EXPECT_EQ(0, access(path.c_str(), F_OK));
+    replSuffixDrop();
+    EXPECT_NE(0, access(path.c_str(), F_OK));
+    EXPECT_FALSE(replSuffixContains(ID_A, 7));
+    EXPECT_EQ(0, replSuffixIsBroken());
+}
+
+TEST_F(ReplSuffixTest, EmptyBaseReassignPersistsOnDisk) {
+    ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 100, "ab", 2));
+    /* Need more free space than available → drop the whole payload. */
+    long long emptied_at = replSuffixEvictOldest(server.repl_suffix_max_bytes);
+    ASSERT_EQ(102, emptied_at);
+    EXPECT_EQ(0, replSuffixLength());
+    EXPECT_EQ(102, replSuffixBaseOffset());
+
+    /* Empty file adopts a new base; header must match across reopen. */
+    ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 500, "Z", 1));
+    EXPECT_EQ(500, replSuffixBaseOffset());
+    EXPECT_EQ(1, replSuffixLength());
+
+    replSuffixShutdown();
+    replSuffixInit();
+    EXPECT_EQ(500, replSuffixBaseOffset());
+    EXPECT_TRUE(replSuffixContains(ID_A, 500));
+    char buf[4] = {0};
+    EXPECT_EQ(1, replSuffixRead(ID_A, 500, buf, 1));
+    EXPECT_EQ('Z', buf[0]);
+}

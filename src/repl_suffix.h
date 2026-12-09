@@ -52,6 +52,6 @@ void replSuffixUnpin(long long offset);
 
 long long replSuffixBaseOffset(void); /* -1 if none */
 long long replSuffixLength(void);     /* payload bytes; 0 if none */
-int replSuffixIsBroken(void); /* non-zero after unrecoverable I/O */
+int replSuffixIsBroken(void);         /* non-zero after unrecoverable I/O */
 
 #endif
