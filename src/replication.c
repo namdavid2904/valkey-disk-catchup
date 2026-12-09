@@ -41,7 +41,6 @@
 #include "connection.h"
 #include "module.h"
 #include "cluster_migrateslots.h"
-#include "repl_fanout.h"
 
 #include <memory.h>
 #include <sys/time.h>
@@ -108,7 +107,7 @@ char *replicationGetReplicaName(client *c) {
 /* Cache the replica's socket peer IP. After a TCP reset getpeername() fails,
  * so replicationGetReplicaName() needs it to still name the replica when it
  * disconnects. */
-void replicationCacheReplicaPeerIp(client *c) {
+static void replicationCacheReplicaPeerIp(client *c) {
     char *ip = c->repl_data->replica_peer_ip;
 
     if (ip[0]) return;
@@ -153,9 +152,8 @@ int bg_unlink(const char *filename) {
  *
  * A hold goes away when the replica comes back and PSYNC is decided (MEMORY
  * or FULL), when a DISK handoff completes, when it expires
- * (catchup-hold-ttl, though not while its replica catches up from disk),
- * when its replication history is no longer valid, when the suffix file no
- * longer covers its offset, or when the backlog is freed.
+ * (catchup-hold-ttl), when its replication history is no longer valid, when
+ * the suffix file no longer covers its offset, or when the backlog is freed.
  * No backlog means no holds: a hold promises bytes from our history, and once
  * the backlog is gone we can never serve them (the replication ID may stay the
  * same, e.g. in replicationAttachToNewPrimary()).
@@ -256,9 +254,7 @@ int replHoldIsValid(const replHold *h) {
 }
 
 /* Drop holds whose history is no longer valid and holds older than
- * catchup-hold-ttl (0 means holds never expire). A replica catching up from
- * disk keeps its hold past the TTL until its handoff, so the bytes its group
- * is reading are not trimmed under it. */
+ * catchup-hold-ttl (0 means holds never expire). */
 void replHoldsPrune(void) {
     if (!server.catchup_holds) return;
     listIter li;
@@ -267,8 +263,7 @@ void replHoldsPrune(void) {
     listRewind(server.catchup_holds, &li);
     while ((ln = listNext(&li)) != NULL) {
         replHold *h = listNodeValue(ln);
-        int expired = server.catchup_hold_ttl && server.unixtime - h->created > server.catchup_hold_ttl &&
-                      !catchupFanoutHasName(h->name);
+        int expired = server.catchup_hold_ttl && server.unixtime - h->created > server.catchup_hold_ttl;
         if (expired || !replHoldIsValid(h)) listDelNode(server.catchup_holds, ln);
     }
 }
@@ -410,7 +405,6 @@ void freeReplicationBacklog(void) {
     resetReplicationBuffer();
     zfree(server.repl_backlog);
     server.repl_backlog = NULL;
-    catchupFanoutDropAll();
 }
 
 /* To make search offset from replication buffer blocks quickly
@@ -1367,8 +1361,8 @@ int startBgsaveForReplication(int mincapa, int req, int rdbver) {
 
 /* SYNC and PSYNC command implementation. */
 void syncCommand(client *c) {
-    /* ignore SYNC if already replica or in monitor mode, or still catching up from disk */
-    if (c->flag.replica || catchupFanoutHasWaiter(c->id)) return;
+    /* ignore SYNC if already replica or in monitor mode */
+    if (c->flag.replica) return;
 
     initClientReplicationData(c);
 
@@ -4912,7 +4906,7 @@ void replicaofCommand(client *c) {
     } else {
         long port;
 
-        if (c->flag.replica || c->flag.repl_catchup) {
+        if (c->flag.replica) {
             /* If a client is already a replica they cannot run this command,
              * because it involves flushing all replicas (including this
              * client) */
@@ -5686,9 +5680,6 @@ void replicationCron(void) {
      * primaries after a failover. */
     if (listLength(server.replicas) == 0 && server.repl_backlog_time_limit && server.repl_backlog &&
         server.primary_host == NULL) {
-        /* A replica catching up from disk is not in server.replicas until its handoff, but it
-         * reads toward this backlog, so it counts as attached. */
-        if (catchupFanoutGroupCount()) server.repl_no_replicas_since = server.unixtime;
         time_t idle = server.unixtime - server.repl_no_replicas_since;
 
         if (idle > server.repl_backlog_time_limit) {

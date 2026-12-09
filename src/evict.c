@@ -34,7 +34,6 @@
 #include "bio.h"
 #include "script.h"
 #include "cluster_migrateslots.h"
-#include "repl_fanout.h"
 #include <math.h>
 
 /* ----------------------------------------------------------------------------
@@ -235,8 +234,6 @@ size_t freeMemoryGetNotCountedMemory(void) {
     if (clusterIsAnySlotExporting()) {
         overhead += clusterGetTotalSlotExportBufferMemory();
     }
-
-    overhead += catchupFanoutOutputBytes();
 
     return overhead;
 }
