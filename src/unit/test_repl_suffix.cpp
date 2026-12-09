@@ -51,9 +51,11 @@ class ReplSuffixTest : public ::testing::Test {
 
         replSuffixShutdown();
         replSuffixInit();
+        replSuffixSpillSetSyncForTest(1);
     }
 
     void TearDown() override {
+        replSuffixSpillPoll();
         replSuffixDrop();
         replSuffixShutdown();
 
@@ -114,21 +116,47 @@ TEST_F(ReplSuffixTest, AppendContainsAndRead) {
     EXPECT_EQ(-1, replSuffixRead(ID_A, base - 1, buf, 8));
 }
 
-TEST_F(ReplSuffixTest, ContiguousAppendOnly) {
+TEST_F(ReplSuffixTest, GapEmptiesCurrentFile) {
     ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 10, "abcd", 4));
-    /* Gap */
-    EXPECT_EQ(C_ERR, replSuffixAppend(ID_A, 20, "xxxx", 4));
-    /* Overlap / rewind */
-    EXPECT_EQ(C_ERR, replSuffixAppend(ID_A, 10, "xxxx", 4));
-    /* Contiguous OK */
-    ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 14, "efgh", 4));
-    EXPECT_EQ(8, replSuffixLength());
+    /* Gap: empty current file, then start at the new offset. */
+    ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 20, "xxxx", 4));
+    EXPECT_EQ(20, replSuffixBaseOffset());
+    EXPECT_EQ(4, replSuffixLength());
+    EXPECT_FALSE(replSuffixContains(ID_A, 10));
+    EXPECT_TRUE(replSuffixContains(ID_A, 20));
 
     char buf[16];
     memset(buf, 0, sizeof(buf));
-    EXPECT_EQ(8, replSuffixRead(ID_A, 10, buf, sizeof(buf)));
-    EXPECT_STREQ("abcdefgh", buf);
+    EXPECT_EQ(4, replSuffixRead(ID_A, 20, buf, sizeof(buf)));
+    EXPECT_STREQ("xxxx", buf);
+
+    /* Contiguous after gap still works. */
+    ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 24, "efgh", 4));
+    EXPECT_EQ(8, replSuffixLength());
 }
+
+TEST_F(ReplSuffixTest, SpillDisabledFastPath) {
+    server.repl_suffix_max_bytes = 0;
+    EXPECT_EQ(C_ERR, replSuffixSpill(ID_A, 0, "x", 1));
+    EXPECT_EQ(0u, replSuffixSpillPending());
+}
+
+TEST_F(ReplSuffixTest, SpillSyncAndQueueBound) {
+    server.repl_suffix_max_bytes = 100;
+    replSuffixShutdown();
+    replSuffixInit();
+    replSuffixSpillSetSyncForTest(1);
+
+    ASSERT_EQ(C_OK, replSuffixSpill(ID_A, 0, "hello-spill", 11));
+    EXPECT_EQ(0u, replSuffixSpillPending()); /* sync commits immediately */
+    EXPECT_TRUE(replSuffixContains(ID_A, 0));
+
+    /* Single chunk larger than the queue bound is skipped. */
+    std::vector<char> big(200, 'Z');
+    EXPECT_EQ(C_ERR, replSuffixSpill(ID_A, 11, big.data(), big.size()));
+    EXPECT_EQ(11, replSuffixLength());
+}
+
 
 TEST_F(ReplSuffixTest, TornFileUnlinkedOnOpen) {
     ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 50, "payload-data", 12));

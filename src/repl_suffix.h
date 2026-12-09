@@ -37,6 +37,19 @@ void replSuffixAfterLoad(void);
 /* Discard all suffix state and on-disk files for the current history. */
 void replSuffixDrop(void);
 
+/* Copy trimmed backlog bytes into the spill queue for BIO append.
+ * Fast-path: max-bytes 0 → C_ERR with no work. Queue full → C_ERR (skip).
+ * Apply BIO completions on the main thread via replSuffixSpillPoll(). */
+int replSuffixSpill(const char *replid, long long offset, const char *data, size_t len);
+void replSuffixSpillPoll(void);
+size_t replSuffixSpillPending(void);
+
+/* Unit-test helper: when set, Spill appends synchronously (no BIO). */
+void replSuffixSpillSetSyncForTest(int on);
+
+/* BIO worker entry: write one spill chunk's payload (see bio.c). */
+void replSuffixBioWrite(void *chunk);
+
 /* True if a usable suffix covers offset for the given replication id. */
 int replSuffixContains(const char *replid, long long offset);
 

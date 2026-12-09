@@ -71,6 +71,7 @@
 #include "bio.h"
 #include "mutexqueue.h"
 #include "tls.h"
+#include "repl_suffix.h"
 #include <stdatomic.h>
 
 static unsigned int bio_job_to_worker[] = {
@@ -80,6 +81,7 @@ static unsigned int bio_job_to_worker[] = {
     [BIO_LAZY_FREE] = 2,
     [BIO_RDB_SAVE] = 3,
     [BIO_TLS_RELOAD] = 4, /* only used when BUILD_TLS=yes */
+    [BIO_REPL_SUFFIX] = 1, /* share AOF worker: serialized disk I/O */
 };
 
 typedef struct {
@@ -140,6 +142,11 @@ typedef union bio_job {
     struct {
         int type;
     } tls_reload_args;
+
+    struct {
+        int type;
+        void *chunk; /* replSuffixSpillChunk * */
+    } repl_suffix_args;
 } bio_job;
 
 void *bioProcessBackgroundJobs(void *arg);
@@ -238,6 +245,12 @@ void bioCreateTlsReloadJob(void) {
     bioSubmitJob(BIO_TLS_RELOAD, job);
 }
 
+void bioCreateReplSuffixSpillJob(void *chunk) {
+    bio_job *job = allocBioJob(0);
+    job->repl_suffix_args.chunk = chunk;
+    bioSubmitJob(BIO_REPL_SUFFIX, job);
+}
+
 void *bioProcessBackgroundJobs(void *arg) {
     bio_worker_data *const bwd = arg;
     sigset_t sigset;
@@ -307,6 +320,8 @@ void *bioProcessBackgroundJobs(void *arg) {
 #else
             serverPanic("BIO_TLS_RELOAD job type requires built-in TLS (BUILD_TLS=yes).");
 #endif
+        } else if (job_type == BIO_REPL_SUFFIX) {
+            replSuffixBioWrite(job->repl_suffix_args.chunk);
         } else {
             serverPanic("Wrong job type in bioProcessBackgroundJobs().");
         }

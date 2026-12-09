@@ -1961,6 +1961,9 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
      * to free replication backlog as much as possible. */
     if (server.repl_backlog) incrementalTrimReplicationBacklog(10 * REPL_BACKLOG_TRIM_BLOCKS_PER_CALL);
 
+    /* Commit completed suffix spill BIO jobs on the main thread. */
+    replSuffixSpillPoll();
+
     /* Disconnect some clients if they are consuming too much memory. */
     evictClients();
 

@@ -38,6 +38,7 @@
 #include "cluster_slot_stats.h"
 #include "bio.h"
 #include "functions.h"
+#include "repl_suffix.h"
 #include "connection.h"
 #include "module.h"
 #include "cluster_migrateslots.h"
@@ -389,6 +390,7 @@ void freeReplicationBacklog(void) {
      * longer serve. Callers may keep the replication ID (e.g.
      * replicationAttachToNewPrimary()), so ID-based pruning is not enough. */
     replHoldsClear();
+    replSuffixDrop();
     if (server.repl_backlog == NULL) return;
 
     /* Decrease the start buffer node reference count. */
@@ -640,6 +642,22 @@ void incrementalTrimReplicationBacklog(size_t max_blocks) {
         /* Remove the node in recorded blocks. */
         uint64_t encoded_offset = htonu64(fo->repl_offset);
         raxRemove(server.repl_backlog->blocks_index, (unsigned char *)&encoded_offset, sizeof(uint64_t), NULL);
+
+        /* Spill bytes holds still need before the block is freed. max-bytes 0
+         * skips this entirely (stock path: one integer check, no holds walk). */
+        if (server.repl_suffix_max_bytes != 0) {
+            long long hold_min = replHoldsMinOffset();
+            if (hold_min >= 0) {
+                long long block_start = fo->repl_offset;
+                long long block_end = block_start + (long long)fo->used;
+                long long spill_from = hold_min > block_start ? hold_min : block_start;
+                if (spill_from < block_end) {
+                    size_t off = (size_t)(spill_from - block_start);
+                    size_t n = (size_t)(block_end - spill_from);
+                    (void)replSuffixSpill(server.replid, spill_from, fo->buf + off, n);
+                }
+            }
+        }
 
         /* Delete the first node from global replication buffer. */
         serverAssert(fo->refcount == 0 && fo->used == fo->size);
