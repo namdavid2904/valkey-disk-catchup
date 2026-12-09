@@ -831,16 +831,36 @@ void replSuffixSpillPoll(void) {
     }
 }
 
+static long long replSuffixTotalLength(void) {
+    long long total = 0;
+    for (int i = 0; i < REPL_SUFFIX_MAX_FILES; i++) {
+        if (suffix.files[i].open) total += suffix.files[i].payload_len;
+    }
+    return total;
+}
+
+/* Prefer the open file with the oldest base (lowest offset). */
+static replSuffixFile *replSuffixOldestFile(void) {
+    replSuffixFile *oldest = NULL;
+    for (int i = 0; i < REPL_SUFFIX_MAX_FILES; i++) {
+        replSuffixFile *f = &suffix.files[i];
+        if (!f->open || f->payload_len <= 0) continue;
+        if (!oldest || f->base_offset < oldest->base_offset) oldest = f;
+    }
+    return oldest;
+}
+
 long long replSuffixEvictOldest(long long need_bytes) {
     if (!suffix.ready || replSuffixDisabled()) return -1;
-    replSuffixFile *f = replSuffixPrimary();
-    if (!f || !f->open || f->payload_len <= 0) return -1;
+    replSuffixFile *f = replSuffixOldestFile();
+    if (!f) return -1;
 
     long long maxb = server.repl_suffix_max_bytes;
-    long long free_bytes = maxb > f->payload_len ? maxb - f->payload_len : 0;
+    long long total = replSuffixTotalLength();
+    long long free_bytes = maxb > total ? maxb - total : 0;
     long long want_free = need_bytes > 0 ? need_bytes : 0;
-    /* Also enforce the cap when over size. */
-    long long over = f->payload_len > maxb ? f->payload_len - maxb : 0;
+    /* Cap counts both ID files. */
+    long long over = total > maxb ? total - maxb : 0;
     long long drop = 0;
     if (free_bytes < want_free) drop = want_free - free_bytes;
     if (over > drop) drop = over;
@@ -856,6 +876,28 @@ long long replSuffixEvictOldest(long long need_bytes) {
     long long old_base = f->base_offset;
     if (!replSuffixRewriteFrom(f, new_base)) return -1;
     return f->base_offset != old_base ? f->base_offset : -1;
+}
+
+/* Apply a CONFIG change to repl-suffix-max-bytes: enable/disable/shrink. */
+void replSuffixApplyMaxBytes(void) {
+    long long new_base;
+
+    if (!suffix.ready) return;
+
+    if (server.repl_suffix_max_bytes == 0) {
+        /* Stop new spill; leave files for a later re-enable / clean shutdown. */
+        return;
+    }
+
+    /* Enabling after Init skipped open: resolve dir and reopen current IDs. */
+    if (!suffix.dir[0]) {
+        if (!replSuffixResolveDir(suffix.dir, sizeof(suffix.dir))) return;
+        replSuffixOpenCurrentHistory();
+    }
+
+    while ((new_base = replSuffixEvictOldest(0)) != -1) {
+        replHoldsSuffixBaseMoved(new_base);
+    }
 }
 
 void replSuffixPinMin(long long offset) {

@@ -73,4 +73,7 @@ long long replSuffixBaseOffset(void); /* -1 if none */
 long long replSuffixLength(void);     /* payload bytes; 0 if none */
 int replSuffixIsBroken(void);         /* non-zero after unrecoverable I/O */
 
+/* CONFIG SET repl-suffix-max-bytes apply: enable/open, shrink+notify holds. */
+void replSuffixApplyMaxBytes(void);
+
 #endif

@@ -304,6 +304,37 @@ TEST_F(ReplSuffixTest, ThirdIdReclaimsNonCurrentSlot) {
     EXPECT_NE(0, access(pathFor(ID_B).c_str(), F_OK));
 }
 
+TEST_F(ReplSuffixTest, HasRangeReflectsContains) {
+    EXPECT_EQ(0, replSuffixHasRange(0));
+    ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 100, "abcd", 4));
+    EXPECT_EQ(1, replSuffixHasRange(100));
+    EXPECT_EQ(1, replSuffixHasRange(103));
+    EXPECT_EQ(0, replSuffixHasRange(104));
+    EXPECT_EQ(0, replSuffixHasRange(99));
+}
+
+TEST_F(ReplSuffixTest, CapCountsBothFiles) {
+    server.repl_suffix_max_bytes = 20;
+    replSuffixShutdown();
+    replSuffixInit();
+    replSuffixSpillSetSyncForTest(1);
+
+    ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 0, "0123456789", 10));
+    ASSERT_EQ(C_OK, replSuffixAppend(ID_B, 100, "ABCDEFGHIJ", 10));
+    /* Total 20 at cap. EvictOldest with need 0 while at cap → no move. */
+    EXPECT_EQ(-1, replSuffixEvictOldest(0));
+
+    /* Shrink cap below total: oldest file (ID_A at base 0) loses prefix. */
+    server.repl_suffix_max_bytes = 12;
+    long long new_base = replSuffixEvictOldest(0);
+    EXPECT_EQ(8, new_base);
+    EXPECT_EQ(2, replSuffixLength()); /* primary ID_A kept 2 */
+    EXPECT_FALSE(replSuffixContains(ID_A, 0));
+    EXPECT_TRUE(replSuffixContains(ID_A, 8));
+    EXPECT_TRUE(replSuffixContains(ID_B, 100));
+    EXPECT_TRUE(replSuffixContains(ID_B, 109));
+}
+
 TEST_F(ReplSuffixTest, CapEvictOldestPrefix) {
     server.repl_suffix_max_bytes = 100;
     replSuffixShutdown();

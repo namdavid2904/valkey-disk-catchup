@@ -334,13 +334,17 @@ const char *catchupDecisionName(catchupDecision d) {
     return "unknown";
 }
 
-/* Stubs until the suffix file and sibling redirect exist. They
- * report "not available", so every PSYNC behaves exactly like stock Valkey. */
+/* True if the on-disk suffix covers offset for the current history. */
 int replSuffixHasRange(long long offset) {
-    UNUSED(offset);
+    if (replSuffixContains(server.replid, offset)) return 1;
+    if (server.second_replid_offset >= 0 &&
+        memcmp(server.replid2, server.replid, CONFIG_RUN_ID_SIZE) != 0 &&
+        replSuffixContains(server.replid2, offset))
+        return 1;
     return 0;
 }
 
+/* PR3 wires Serve; until then DISK decisions fall through to FULL. */
 int replSuffixServe(client *c, long long offset) {
     UNUSED(c);
     UNUSED(offset);
