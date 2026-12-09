@@ -80,7 +80,7 @@ static unsigned int bio_job_to_worker[] = {
     [BIO_CLOSE_AOF] = 1,
     [BIO_LAZY_FREE] = 2,
     [BIO_RDB_SAVE] = 3,
-    [BIO_TLS_RELOAD] = 4, /* only used when BUILD_TLS=yes */
+    [BIO_TLS_RELOAD] = 4,  /* only used when BUILD_TLS=yes */
     [BIO_REPL_SUFFIX] = 1, /* share AOF worker: serialized disk I/O */
 };
 
