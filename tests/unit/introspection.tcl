@@ -1274,6 +1274,7 @@ start_server {tags {"introspection"}} {
             rdma-rx-size
             rdma-bind
             rdma-port
+            repl-suffix-dir
         }
 
         if {!$::tls} {
@@ -1479,6 +1480,7 @@ start_server {tags {"introspection"}} {
 
     test {CONFIG SET set immutable} {
         assert_error "ERR *immutable*" {r config set daemonize yes}
+        assert_error "ERR *immutable*" {r config set repl-suffix-dir /tmp/other-suffix}
     }
 
     test {CONFIG GET hidden configs} {

@@ -32,6 +32,7 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 #include "server.h"
+#include "repl_suffix.h"
 #include "connection.h"
 #include "monotonic.h"
 #include "cluster.h"
@@ -2908,6 +2909,7 @@ void initServer(void) {
     server.replicas = listCreate();
     server.catchup_holds = listCreate();
     listSetFreeMethod(server.catchup_holds, zfree);
+    replSuffixInit();
     server.monitors = listCreate();
     server.replicas_waiting_psync = raxNew();
     server.wait_before_rdb_client_free = DEFAULT_WAIT_BEFORE_RDB_CLIENT_FREE;
@@ -4954,6 +4956,8 @@ int finishShutdown(void) {
     /* Best effort flush of replica output buffers, so that we hopefully
      * send them pending writes. */
     flushReplicasOutputBuffers();
+
+    replSuffixShutdown();
 
     /* Close the listening sockets. Apparently this allows faster restarts. */
     closeListeningSockets(1);
