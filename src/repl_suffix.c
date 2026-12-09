@@ -8,6 +8,7 @@
 #include "endianconv.h"
 #include "repl_suffix.h"
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <sys/stat.h>
@@ -15,29 +16,27 @@
 
 /* On-disk layout (little-endian fixed fields, no full-payload CRC):
  *
- *   [header]
+ *   [header 76 bytes]
  *   [payload: payload_len raw replication-stream bytes]
- *   [index: index_count × (logical_offset, file_offset)]
  *
- * Append commits by writing payload first, rewriting the trailing index, then
- * updating header payload_len / index_count. A crash before the header update
- * leaves size vs payload_len inconsistent → unlink on open (torn → FULL).
+ * Version 2 dropped the trailing sparse index from v1. Seek is
+ * HDR + (logical - base). Open requires size == HDR + payload_len;
+ * any index-era or size mismatch → unlink (torn → FULL).
  *
- * Sparse index: one entry every REPL_SUFFIX_INDEX_INTERVAL payload bytes
- * (plus an entry at the base). Index inconsistency → unlink.
+ * Append commits by writing payload first, then updating header
+ * payload_len. A crash before the header update leaves size vs
+ * payload_len inconsistent → unlink on open.
+ *
+ * Clean shutdown: fsync open files, then write a dir-level "clean"
+ * marker. Init keeps files only when that marker is present; otherwise
+ * unlink every suffix-*.dat (holds do not survive restart).
  */
 
 #define REPL_SUFFIX_MAGIC 0x58534652u /* 'RSFX' */
-#define REPL_SUFFIX_VERSION 1u
-#define REPL_SUFFIX_INDEX_INTERVAL (64 * 1024)
+#define REPL_SUFFIX_VERSION 2u
 #define REPL_SUFFIX_MAX_FILES 2
 #define REPL_SUFFIX_HDR_SIZE 76
-#define REPL_SUFFIX_IDX_SIZE 16
-
-typedef struct {
-    int64_t logical_offset;
-    int64_t file_offset;
-} replSuffixIndexEntry;
+#define REPL_SUFFIX_CLEAN_NAME "clean"
 
 typedef struct {
     int fd;
@@ -45,9 +44,6 @@ typedef struct {
     char replid[CONFIG_RUN_ID_SIZE + 1];
     long long base_offset;
     long long payload_len; /* committed visible length */
-    replSuffixIndexEntry *index;
-    uint32_t index_count;
-    uint32_t index_cap;
     int open;
 } replSuffixFile;
 
@@ -75,22 +71,17 @@ static long long replSuffixPayloadFileOff(long long payload_off) {
     return (long long)REPL_SUFFIX_HDR_SIZE + payload_off;
 }
 
-static long long replSuffixIndexFileOff(long long payload_len) {
+static long long replSuffixExpectedSize(long long payload_len) {
     return replSuffixPayloadFileOff(payload_len);
-}
-
-static long long replSuffixExpectedSize(long long payload_len, uint32_t index_count) {
-    return replSuffixIndexFileOff(payload_len) + (long long)index_count * REPL_SUFFIX_IDX_SIZE;
 }
 
 static void replSuffixEncodeHeader(unsigned char *buf,
                                    const char *replid,
                                    long long base_offset,
-                                   long long payload_len,
-                                   uint32_t index_count) {
+                                   long long payload_len) {
     uint32_t magic = REPL_SUFFIX_MAGIC;
     uint32_t version = REPL_SUFFIX_VERSION;
-    uint32_t reserved = 0;
+    uint32_t zero = 0;
     int64_t base = base_offset;
     int64_t plen = payload_len;
 
@@ -99,8 +90,6 @@ static void replSuffixEncodeHeader(unsigned char *buf,
     version = intrev32ifbe(version);
     base = intrev64ifbe(base);
     plen = intrev64ifbe(plen);
-    index_count = intrev32ifbe(index_count);
-    reserved = intrev32ifbe(reserved);
 
     memcpy(buf + 0, &magic, 4);
     memcpy(buf + 4, &version, 4);
@@ -108,18 +97,17 @@ static void replSuffixEncodeHeader(unsigned char *buf,
     /* bytes 48..51 pad already zero */
     memcpy(buf + 52, &base, 8);
     memcpy(buf + 60, &plen, 8);
-    memcpy(buf + 68, &index_count, 4);
-    memcpy(buf + 72, &reserved, 4);
+    /* bytes 68..75 reserved (were index_count / reserved in v1) */
+    memcpy(buf + 68, &zero, 4);
+    memcpy(buf + 72, &zero, 4);
 }
 
 static int replSuffixDecodeHeader(const unsigned char *buf,
                                   char *replid,
                                   long long *base_offset,
-                                  long long *payload_len,
-                                  uint32_t *index_count) {
-    uint32_t magic, version, reserved;
+                                  long long *payload_len) {
+    uint32_t magic, version;
     int64_t base, plen;
-    uint32_t icount;
 
     memcpy(&magic, buf + 0, 4);
     memcpy(&version, buf + 4, 4);
@@ -127,37 +115,18 @@ static int replSuffixDecodeHeader(const unsigned char *buf,
     replid[CONFIG_RUN_ID_SIZE] = '\0';
     memcpy(&base, buf + 52, 8);
     memcpy(&plen, buf + 60, 8);
-    memcpy(&icount, buf + 68, 4);
-    memcpy(&reserved, buf + 72, 4);
-    UNUSED(reserved);
 
     magic = intrev32ifbe(magic);
     version = intrev32ifbe(version);
     base = intrev64ifbe(base);
     plen = intrev64ifbe(plen);
-    icount = intrev32ifbe(icount);
 
+    /* v1 index-bearing files and other versions are unlinked on open. */
     if (magic != REPL_SUFFIX_MAGIC || version != REPL_SUFFIX_VERSION) return 0;
     if (plen < 0 || base < 0) return 0;
     *base_offset = base;
     *payload_len = plen;
-    *index_count = icount;
     return 1;
-}
-
-static void replSuffixEncodeIndexEntry(unsigned char *buf, const replSuffixIndexEntry *e) {
-    int64_t logical = intrev64ifbe(e->logical_offset);
-    int64_t fileoff = intrev64ifbe(e->file_offset);
-    memcpy(buf, &logical, 8);
-    memcpy(buf + 8, &fileoff, 8);
-}
-
-static void replSuffixDecodeIndexEntry(const unsigned char *buf, replSuffixIndexEntry *e) {
-    int64_t logical, fileoff;
-    memcpy(&logical, buf, 8);
-    memcpy(&fileoff, buf + 8, 8);
-    e->logical_offset = intrev64ifbe(logical);
-    e->file_offset = intrev64ifbe(fileoff);
 }
 
 /* "/suffix-" + 40-char replid + ".dat" + NUL */
@@ -195,90 +164,84 @@ static int replSuffixPathFor(const char *dir, const char *replid, char *out, siz
     return 1;
 }
 
+static int replSuffixCleanPath(char *out, size_t outlen) {
+    size_t dirlen = strlen(suffix.dir);
+    size_t namelen = strlen(REPL_SUFFIX_CLEAN_NAME);
+    if (dirlen + 1 + namelen + 1 > outlen) return 0;
+    memcpy(out, suffix.dir, dirlen);
+    out[dirlen] = '/';
+    memcpy(out + dirlen + 1, REPL_SUFFIX_CLEAN_NAME, namelen + 1);
+    return 1;
+}
+
+static int replSuffixHasCleanMarker(void) {
+    char path[PATH_MAX];
+    if (!replSuffixCleanPath(path, sizeof(path))) return 0;
+    return access(path, F_OK) == 0;
+}
+
+static void replSuffixWriteCleanMarker(void) {
+    char path[PATH_MAX];
+    int fd;
+
+    if (!suffix.dir[0]) return;
+    if (!replSuffixCleanPath(path, sizeof(path))) return;
+    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return;
+    (void)fsync(fd);
+    close(fd);
+}
+
+static void replSuffixRemoveCleanMarker(void) {
+    char path[PATH_MAX];
+    if (!replSuffixCleanPath(path, sizeof(path))) return;
+    unlink(path);
+}
+
+/* Dirent name is "suffix-" + 40-char replid + ".dat" (no leading slash). */
+static int replSuffixIsDataFileName(const char *name) {
+    size_t n = strlen(name);
+    if (n != 7 + CONFIG_RUN_ID_SIZE + 4) return 0;
+    if (memcmp(name, "suffix-", 7) != 0) return 0;
+    if (memcmp(name + 7 + CONFIG_RUN_ID_SIZE, ".dat", 4) != 0) return 0;
+    return 1;
+}
+
+static void replSuffixUnlinkAllDataFiles(void) {
+    DIR *d;
+    struct dirent *de;
+    char path[PATH_MAX];
+    size_t dirlen;
+
+    if (!suffix.dir[0]) return;
+    d = opendir(suffix.dir);
+    if (!d) return;
+    dirlen = strlen(suffix.dir);
+    while ((de = readdir(d)) != NULL) {
+        if (!replSuffixIsDataFileName(de->d_name)) continue;
+        if (dirlen + 1 + strlen(de->d_name) + 1 > sizeof(path)) continue;
+        memcpy(path, suffix.dir, dirlen);
+        path[dirlen] = '/';
+        memcpy(path + dirlen + 1, de->d_name, strlen(de->d_name) + 1);
+        unlink(path);
+    }
+    closedir(d);
+}
+
 static void replSuffixFileReset(replSuffixFile *f) {
     if (f->fd >= 0) {
         close(f->fd);
         f->fd = -1;
     }
-    zfree(f->index);
     memset(f, 0, sizeof(*f));
     f->fd = -1;
     f->base_offset = -1;
 }
 
-static int replSuffixEnsureIndexCap(replSuffixFile *f, uint32_t need) {
-    if (f->index_cap >= need) return 1;
-    uint32_t cap = f->index_cap ? f->index_cap : 8;
-    while (cap < need) {
-        if (cap > UINT32_MAX / 2) return 0;
-        cap *= 2;
-    }
-    replSuffixIndexEntry *n = zrealloc(f->index, sizeof(*n) * cap);
-    if (!n) return 0;
-    f->index = n;
-    f->index_cap = cap;
-    return 1;
-}
-
-static int replSuffixValidateIndex(replSuffixFile *f) {
-    if (f->payload_len == 0) return f->index_count == 0;
-    if (f->index_count == 0) return 0;
-    if (f->index[0].logical_offset != f->base_offset) return 0;
-    if (f->index[0].file_offset != REPL_SUFFIX_HDR_SIZE) return 0;
-
-    for (uint32_t i = 0; i < f->index_count; i++) {
-        long long logical = f->index[i].logical_offset;
-        long long fileoff = f->index[i].file_offset;
-        long long payload_off = logical - f->base_offset;
-        if (payload_off < 0 || payload_off >= f->payload_len) return 0;
-        if (fileoff != replSuffixPayloadFileOff(payload_off)) return 0;
-        if (i > 0) {
-            long long prev = f->index[i - 1].logical_offset;
-            if (logical <= prev) return 0;
-            if (logical - prev > REPL_SUFFIX_INDEX_INTERVAL) return 0;
-        }
-    }
-    /* Last index must cover within one interval of the end. */
-    long long last = f->index[f->index_count - 1].logical_offset;
-    long long end = f->base_offset + f->payload_len;
-    if (end - last > REPL_SUFFIX_INDEX_INTERVAL) return 0;
-    return 1;
-}
-
 static int replSuffixWriteHeader(replSuffixFile *f) {
     unsigned char buf[REPL_SUFFIX_HDR_SIZE];
-    replSuffixEncodeHeader(buf, f->replid, f->base_offset, f->payload_len, f->index_count);
+    replSuffixEncodeHeader(buf, f->replid, f->base_offset, f->payload_len);
     if (pwrite(f->fd, buf, REPL_SUFFIX_HDR_SIZE, 0) != REPL_SUFFIX_HDR_SIZE) return 0;
-    return 1;
-}
-
-static int replSuffixWriteIndex(replSuffixFile *f) {
-    long long off = replSuffixIndexFileOff(f->payload_len);
-    for (uint32_t i = 0; i < f->index_count; i++) {
-        unsigned char buf[REPL_SUFFIX_IDX_SIZE];
-        replSuffixEncodeIndexEntry(buf, &f->index[i]);
-        if (pwrite(f->fd, buf, REPL_SUFFIX_IDX_SIZE, off) != REPL_SUFFIX_IDX_SIZE) return 0;
-        off += REPL_SUFFIX_IDX_SIZE;
-    }
-    if (ftruncate(f->fd, replSuffixExpectedSize(f->payload_len, f->index_count)) != 0) return 0;
-    return 1;
-}
-
-static int replSuffixRebuildIndex(replSuffixFile *f) {
-    f->index_count = 0;
-    if (f->payload_len == 0) return 1;
-    if (!replSuffixEnsureIndexCap(f, 1)) return 0;
-
-    long long logical = f->base_offset;
-    long long end = f->base_offset + f->payload_len;
-    while (logical < end) {
-        if (!replSuffixEnsureIndexCap(f, f->index_count + 1)) return 0;
-        f->index[f->index_count].logical_offset = logical;
-        f->index[f->index_count].file_offset = replSuffixPayloadFileOff(logical - f->base_offset);
-        f->index_count++;
-        if (end - logical <= REPL_SUFFIX_INDEX_INTERVAL) break;
-        logical += REPL_SUFFIX_INDEX_INTERVAL;
-    }
     return 1;
 }
 
@@ -300,7 +263,6 @@ static int replSuffixOpenExisting(replSuffixFile *f) {
     unsigned char hdr[REPL_SUFFIX_HDR_SIZE];
     char replid[CONFIG_RUN_ID_SIZE + 1];
     long long base, plen;
-    uint32_t icount;
     struct stat st;
 
     f->fd = open(f->path, O_RDWR);
@@ -308,25 +270,13 @@ static int replSuffixOpenExisting(replSuffixFile *f) {
     if (fstat(f->fd, &st) != 0) goto bad;
     if (st.st_size < REPL_SUFFIX_HDR_SIZE) goto bad;
     if (!replSuffixReadFully(f->fd, hdr, REPL_SUFFIX_HDR_SIZE, 0)) goto bad;
-    if (!replSuffixDecodeHeader(hdr, replid, &base, &plen, &icount)) goto bad;
+    if (!replSuffixDecodeHeader(hdr, replid, &base, &plen)) goto bad;
     if (memcmp(replid, f->replid, CONFIG_RUN_ID_SIZE) != 0) goto bad;
-    if (st.st_size != replSuffixExpectedSize(plen, icount)) goto bad;
+    /* Index-era files are larger than HDR + payload_len → unlink. */
+    if (st.st_size != replSuffixExpectedSize(plen)) goto bad;
 
     f->base_offset = base;
     f->payload_len = plen;
-    f->index_count = 0;
-    if (icount) {
-        if (!replSuffixEnsureIndexCap(f, icount)) goto bad;
-        long long ioff = replSuffixIndexFileOff(plen);
-        for (uint32_t i = 0; i < icount; i++) {
-            unsigned char buf[REPL_SUFFIX_IDX_SIZE];
-            if (!replSuffixReadFully(f->fd, buf, REPL_SUFFIX_IDX_SIZE, ioff + (long long)i * REPL_SUFFIX_IDX_SIZE))
-                goto bad;
-            replSuffixDecodeIndexEntry(buf, &f->index[i]);
-        }
-        f->index_count = icount;
-    }
-    if (!replSuffixValidateIndex(f)) goto bad;
     f->open = 1;
     return 1;
 
@@ -334,10 +284,6 @@ bad:
     close(f->fd);
     f->fd = -1;
     replSuffixUnlinkPath(f->path);
-    zfree(f->index);
-    f->index = NULL;
-    f->index_cap = 0;
-    f->index_count = 0;
     f->base_offset = -1;
     f->payload_len = 0;
     f->open = 0;
@@ -349,7 +295,6 @@ static int replSuffixCreateNew(replSuffixFile *f, long long base_offset) {
     if (f->fd < 0) return 0;
     f->base_offset = base_offset;
     f->payload_len = 0;
-    f->index_count = 0;
     if (!replSuffixWriteHeader(f)) {
         close(f->fd);
         f->fd = -1;
@@ -424,19 +369,7 @@ static long long replSuffixPinFloor(void) {
 static int replSuffixSeekPayload(replSuffixFile *f, long long offset, long long *file_off) {
     if (!f->open || f->payload_len <= 0) return 0;
     if (offset < f->base_offset || offset >= f->base_offset + f->payload_len) return 0;
-
-    /* Binary search last index entry with logical_offset <= offset. */
-    uint32_t lo = 0, hi = f->index_count;
-    while (lo + 1 < hi) {
-        uint32_t mid = lo + (hi - lo) / 2;
-        if (f->index[mid].logical_offset <= offset)
-            lo = mid;
-        else
-            hi = mid;
-    }
-    long long base_logical = f->index[lo].logical_offset;
-    long long base_file = f->index[lo].file_offset;
-    *file_off = base_file + (offset - base_logical);
+    *file_off = replSuffixPayloadFileOff(offset - f->base_offset);
     return 1;
 }
 
@@ -484,18 +417,13 @@ static int replSuffixRewriteFrom(replSuffixFile *f, long long new_base) {
         }
     }
 
-    if (!replSuffixRebuildIndex(&nf)) goto err;
     if (!replSuffixWriteHeader(&nf)) goto err;
-    if (!replSuffixWriteIndex(&nf)) goto err;
+    if (ftruncate(tfd, replSuffixExpectedSize(keep)) != 0) goto err;
 
     /* Swap onto the live path. */
     close(f->fd);
     f->fd = -1;
     if (rename(tmppath, f->path) != 0) goto err;
-    zfree(f->index);
-    f->index = nf.index;
-    f->index_cap = nf.index_cap;
-    f->index_count = nf.index_count;
     f->base_offset = nf.base_offset;
     f->payload_len = nf.payload_len;
     f->fd = tfd;
@@ -507,7 +435,6 @@ err:
     if (tfd >= 0) close(tfd);
     unlink(tmppath);
     zfree(buf);
-    zfree(nf.index);
     replSuffixMarkBroken();
     return 0;
 }
@@ -522,10 +449,17 @@ void replSuffixInit(void) {
     }
     suffix.ready = 1;
 
-    /* Disabled: no mkdir / no open (stock path). */
+    /* Disabled: no mkdir / no open / no unclean GC (stock path). */
     if (server.repl_suffix_max_bytes == 0) return;
 
     if (!replSuffixResolveDir(suffix.dir, sizeof(suffix.dir))) return;
+
+    /* Keep files only after a prior clean shutdown; otherwise wipe. */
+    if (replSuffixHasCleanMarker()) {
+        replSuffixRemoveCleanMarker();
+    } else {
+        replSuffixUnlinkAllDataFiles();
+    }
 
     /* Open existing files for current history if present; torn → unlink. */
     if (server.replid[0]) {
@@ -556,6 +490,8 @@ void replSuffixShutdown(void) {
         }
         replSuffixFileReset(&suffix.files[i]);
     }
+    /* Marker means the next Init may reopen leftover files. */
+    if (suffix.dir[0]) replSuffixWriteCleanMarker();
     zfree(suffix.pins);
     memset(&suffix, 0, sizeof(suffix));
     for (int i = 0; i < REPL_SUFFIX_MAX_FILES; i++) {
@@ -637,35 +573,12 @@ int replSuffixAppend(const char *replid, long long offset, const char *data, siz
         return C_ERR;
     }
 
+    /* Commit: publish length in the header after the payload is durable
+     * enough for this process (BIO fsync comes later). Truncate so a
+     * failed prior write cannot leave a longer file than the header. */
     long long new_len = f->payload_len + (long long)len;
-    /* Ensure index covers [base, base+new_len). */
-    if (f->index_count == 0) {
-        if (!replSuffixEnsureIndexCap(f, 1)) {
-            replSuffixMarkBroken();
-            return C_ERR;
-        }
-        f->index[0].logical_offset = f->base_offset;
-        f->index[0].file_offset = REPL_SUFFIX_HDR_SIZE;
-        f->index_count = 1;
-    }
-    long long next_idx_logical = f->index[f->index_count - 1].logical_offset + REPL_SUFFIX_INDEX_INTERVAL;
-    long long new_end = f->base_offset + new_len;
-    while (next_idx_logical < new_end) {
-        if (!replSuffixEnsureIndexCap(f, f->index_count + 1)) {
-            replSuffixMarkBroken();
-            return C_ERR;
-        }
-        f->index[f->index_count].logical_offset = next_idx_logical;
-        f->index[f->index_count].file_offset = replSuffixPayloadFileOff(next_idx_logical - f->base_offset);
-        f->index_count++;
-        next_idx_logical += REPL_SUFFIX_INDEX_INTERVAL;
-    }
-
-    /* Commit: rewrite index at new end, then publish length in the header. */
     f->payload_len = new_len;
-    if (!replSuffixWriteIndex(f) || !replSuffixWriteHeader(f)) {
-        /* Roll back the in-memory length so Contains cannot see uncommitted.
-         * Base was already synced to disk when the empty file adopted it. */
+    if (ftruncate(f->fd, replSuffixExpectedSize(new_len)) != 0 || !replSuffixWriteHeader(f)) {
         f->payload_len = payload_off;
         replSuffixMarkBroken();
         return C_ERR;

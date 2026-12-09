@@ -108,7 +108,7 @@ TEST_F(ReplSuffixTest, AppendContainsAndRead) {
     EXPECT_EQ(5, replSuffixRead(ID_A, base + 6, buf, 5));
     EXPECT_EQ(0, memcmp(buf, payload + 6, 5));
 
-    /* At end → 0 (caller may attach to backlog). */
+    /* At end → 0 (suffix EOF only; Serve owns continuity). */
     EXPECT_EQ(0, replSuffixRead(ID_A, base + (long long)len, buf, 8));
     /* Before base → -1. */
     EXPECT_EQ(-1, replSuffixRead(ID_A, base - 1, buf, 8));
@@ -181,8 +181,8 @@ TEST_F(ReplSuffixTest, CommittedLengthSurvivesReopen) {
     EXPECT_EQ(want, std::string(buf.data()));
 }
 
-TEST_F(ReplSuffixTest, IndexIntervalSeek) {
-    /* Append more than one 64 KiB interval and read across the boundary. */
+TEST_F(ReplSuffixTest, SeekAcrossLargePayload) {
+    /* Seeks are HDR + (logical - base); read across a former index interval. */
     const size_t chunk = 32 * 1024;
     std::vector<char> a(chunk, 'A');
     std::vector<char> b(chunk, 'B');
@@ -205,6 +205,39 @@ TEST_F(ReplSuffixTest, IndexIntervalSeek) {
 
     EXPECT_EQ(4, replSuffixRead(ID_A, 64 * 1024, probe, 4));
     EXPECT_EQ(0, memcmp(probe, "CCCC", 4));
+}
+
+TEST_F(ReplSuffixTest, UncleanRestartUnlinksFiles) {
+    ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 10, "hello", 5));
+    std::string path = pathFor(ID_A);
+    ASSERT_EQ(0, access(path.c_str(), F_OK));
+    replSuffixShutdown();
+
+    /* Clean shutdown wrote the marker; remove it to simulate a crash. */
+    std::string marker = std::string(tmpdir) + "/clean";
+    ASSERT_EQ(0, unlink(marker.c_str()));
+
+    replSuffixInit();
+    EXPECT_FALSE(replSuffixContains(ID_A, 10));
+    EXPECT_EQ(-1, replSuffixBaseOffset());
+    EXPECT_NE(0, access(path.c_str(), F_OK));
+}
+
+TEST_F(ReplSuffixTest, IndexEraFileUnlinkedOnOpen) {
+    ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 1, "xyz", 3));
+    std::string path = pathFor(ID_A);
+    replSuffixShutdown();
+
+    /* Downgrade the header version to v1 (index-era) → unlink on open. */
+    int fd = open(path.c_str(), O_RDWR);
+    ASSERT_GE(fd, 0);
+    uint32_t v1 = 1;
+    ASSERT_EQ(4, pwrite(fd, &v1, 4, 4));
+    close(fd);
+
+    replSuffixInit();
+    EXPECT_FALSE(replSuffixContains(ID_A, 1));
+    EXPECT_NE(0, access(path.c_str(), F_OK));
 }
 
 TEST_F(ReplSuffixTest, CapEvictOldestPrefix) {

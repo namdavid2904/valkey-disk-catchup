@@ -16,12 +16,14 @@
  * - Empty holds => nothing is spilled.
  * - Payload bytes are exact replication stream bytes (same as replBufBlock).
  * - A torn or corrupt file is deleted on open; missing range means FULL.
+ * - Files are kept across restart only after a clean shutdown; unclean → unlink.
  * - Cap eviction deletes the oldest contiguous prefix only; never punch holes.
  * - repl-suffix-max-bytes 0 disables the feature (no spill, contains is false).
  *
  * Return conventions for read:
  * - >0  number of bytes copied into buf
- * -  0  no more suffix bytes at this offset (caller may attach to the backlog)
+ * -  0  suffix EOF at this offset only (not "safe to attach to backlog";
+ *       Serve owns continuity vs the in-memory backlog)
  * - -1  missing, broken, or disabled
  */
 
