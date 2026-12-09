@@ -2146,6 +2146,8 @@ struct valkeyServer {
                                                  Only valid if server.replicas len is 0. */
     list *catchup_holds;                        /* List of replHold, one per disconnected replica. */
     time_t catchup_hold_ttl;                    /* Seconds a hold lives. 0 means never expire. */
+    char *repl_suffix_dir;                      /* Directory for the catch-up suffix file. NULL => under dir. */
+    long long repl_suffix_max_bytes;            /* Cap for suffix payload. 0 disables spill. */
     int repl_min_replicas_to_write;             /* Min number of replicas to write. */
     int repl_min_replicas_max_lag;              /* Max lag of <count> replicas to write. */
     int repl_good_replicas_count;               /* Number of replicas with lag <= max_lag. */
