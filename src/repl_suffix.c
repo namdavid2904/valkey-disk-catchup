@@ -13,7 +13,9 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <stdarg.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -88,7 +90,23 @@ static void replSuffixEnforceCap(void);
 
 /* -------------------- helpers -------------------- */
 
+/* server.logfile is unset in some unit-test processes; skip logging then. */
+static void replSuffixLog(int level, const char *fmt, ...) {
+    va_list ap;
+    char msg[LOG_MAX_LEN];
+
+    if (!server.logfile) return;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    serverLogRaw(level, msg);
+}
+
 static void replSuffixMarkBroken(void) {
+    if (!suffix.broken) {
+        replSuffixLog(LL_WARNING, "Replication suffix marked broken; disk catch-up "
+                                  "disabled until restart");
+    }
     suffix.broken = 1;
 }
 
@@ -595,12 +613,18 @@ void replSuffixShutdown(void) {
 }
 
 void replSuffixDrop(void) {
+    int had_files = 0;
+
     if (!suffix.ready) return;
     replSuffixSpillCancelAll();
     for (int i = 0; i < REPL_SUFFIX_MAX_FILES; i++) {
-        if (suffix.files[i].path[0]) replSuffixUnlinkPath(suffix.files[i].path);
+        if (suffix.files[i].path[0]) {
+            had_files = 1;
+            replSuffixUnlinkPath(suffix.files[i].path);
+        }
         replSuffixFileReset(&suffix.files[i]);
     }
+    if (had_files) replSuffixLog(LL_NOTICE, "Replication suffix files dropped");
     zfree(suffix.pins);
     suffix.pins = NULL;
     suffix.pin_count = 0;
@@ -634,13 +658,27 @@ static long long replSuffixReadFile(replSuffixFile *f, long long offset, char *b
     return toread;
 }
 
+/* Previous-id bytes are only valid through second_replid_offset (PSYNC history). */
+static int replSuffixReplid2OffsetAllowed(long long offset) {
+    return server.second_replid_offset >= 0 && offset <= server.second_replid_offset;
+}
+
+static int replSuffixIsReplid2(const char *replid) {
+    return server.second_replid_offset >= 0 &&
+           memcmp(server.replid2, server.replid, CONFIG_RUN_ID_SIZE) != 0 &&
+           memcmp(replid, server.replid2, CONFIG_RUN_ID_SIZE) == 0;
+}
+
 long long replSuffixRead(const char *replid, long long offset, char *buf, long long len) {
     long long n;
 
     if (!suffix.ready || replSuffixDisabled() || !replid || !buf || len <= 0) return -1;
 
-    /* Prefer the caller's id when it covers the offset. */
-    if (replSuffixContains(replid, offset)) return replSuffixReadFile(replSuffixFind(replid), offset, buf, len);
+    /* Prefer the caller's id when it covers the offset and history allows it. */
+    if (replSuffixContains(replid, offset)) {
+        if (replSuffixIsReplid2(replid) && !replSuffixReplid2OffsetAllowed(offset)) return -1;
+        return replSuffixReadFile(replSuffixFind(replid), offset, buf, len);
+    }
 
     /* After failover, trim spills under server.replid only (one copy; cap-safe).
      * HasRange already searches both history files by offset. Read must too when
@@ -652,10 +690,8 @@ long long replSuffixRead(const char *replid, long long offset, char *buf, long l
         replSuffixContains(server.replid, offset)) {
         return replSuffixReadFile(replSuffixFind(server.replid), offset, buf, len);
     }
-    if (server.second_replid_offset >= 0 &&
-        memcmp(server.replid2, server.replid, CONFIG_RUN_ID_SIZE) != 0 &&
-        memcmp(replid, server.replid2, CONFIG_RUN_ID_SIZE) != 0 &&
-        replSuffixContains(server.replid2, offset)) {
+    if (replSuffixIsReplid2(server.replid2) && memcmp(replid, server.replid2, CONFIG_RUN_ID_SIZE) != 0 &&
+        replSuffixReplid2OffsetAllowed(offset) && replSuffixContains(server.replid2, offset)) {
         return replSuffixReadFile(replSuffixFind(server.replid2), offset, buf, len);
     }
 
@@ -691,6 +727,8 @@ static int replSuffixEmptyCurrent(replSuffixFile *f, long long offset) {
         replSuffixMarkBroken();
         return 0;
     }
+    /* Same as eviction: holds below the new base can only FULL now. */
+    replHoldsSuffixBaseMoved(offset);
     return 1;
 }
 
@@ -719,7 +757,10 @@ static int replSuffixCommitLength(replSuffixFile *f, size_t len) {
     long long new_len = prev + (long long)len;
     f->payload_len = new_len;
     if (f->pending_len >= (long long)len) f->pending_len -= (long long)len;
-    if (ftruncate(f->fd, replSuffixExpectedSize(new_len)) != 0 || !replSuffixWriteHeader(f)) {
+    /* Keep already-written pending bytes on disk. Header still exposes only
+     * committed length so readers never see uncommitted payload. */
+    if (ftruncate(f->fd, replSuffixExpectedSize(new_len + f->pending_len)) != 0 ||
+        !replSuffixWriteHeader(f)) {
         f->payload_len = prev;
         replSuffixMarkBroken();
         return 0;
@@ -836,7 +877,10 @@ int replSuffixSpill(const char *replid, long long offset, const char *data, size
 
     limit = replSuffixSpillQueueLimit();
     /* One chunk larger than the bound is always skipped (sync or async). */
-    if (len > limit) return C_ERR;
+    if (len > limit) {
+        replSuffixLog(LL_NOTICE, "Replication suffix spill skipped: chunk larger than queue bound");
+        return C_ERR;
+    }
 
     f = replSuffixFind(replid);
     if (!f) {
@@ -851,7 +895,10 @@ int replSuffixSpill(const char *replid, long long offset, const char *data, size
     /* Gap empty-current may drop this id's pending before we judge queue room. */
     if (!replSuffixPrepareContiguous(f, offset)) return C_ERR;
 
-    if (suffix.spill_pending_bytes + len > limit) return C_ERR;
+    if (suffix.spill_pending_bytes + len > limit) {
+        replSuffixLog(LL_NOTICE, "Replication suffix spill skipped: queue full");
+        return C_ERR;
+    }
 
     chunk = zcalloc(sizeof(*chunk));
     if (!chunk) return C_ERR;
@@ -954,9 +1001,20 @@ long long replSuffixEvictOldest(long long need_bytes) {
     /* Cap counts both ID files. */
     long long over = total > maxb ? total - maxb : 0;
     long long drop = 0;
+    long long step;
     if (free_bytes < want_free) drop = want_free - free_bytes;
     if (over > drop) drop = over;
     if (drop <= 0) return -1;
+
+    /* Evict in large steps so at-cap spill does not rewrite the whole file on
+     * the main thread once per tiny chunk (would stall SET). */
+    step = maxb / 16;
+    if (maxb >= (long long)(16 * 1024 * 1024)) {
+        if (step < (long long)(1024 * 1024)) step = (long long)(1024 * 1024);
+    } else if (step < 1) {
+        step = over > 0 ? over : 1;
+    }
+    if (drop < step) drop = step;
     if (drop > f->payload_len) drop = f->payload_len;
 
     long long new_base = f->base_offset + drop;
@@ -964,6 +1022,10 @@ long long replSuffixEvictOldest(long long need_bytes) {
     if (new_base > floor) new_base = floor;
     if (new_base <= f->base_offset) return -1;
     if (new_base > f->base_offset + f->payload_len) new_base = f->base_offset + f->payload_len;
+
+    /* Same seam as gap: in-flight writes target the old layout/inode. */
+    replSuffixInvalidateInflightForReplid(f->replid);
+    f->pending_len = 0;
 
     long long old_base = f->base_offset;
     if (!replSuffixRewriteFrom(f, new_base)) return -1;
@@ -986,7 +1048,10 @@ void replSuffixApplyMaxBytes(void) {
     if (!suffix.ready) return;
 
     if (server.repl_suffix_max_bytes == 0) {
-        /* Stop new spill; leave files for a later re-enable / clean shutdown. */
+        /* Stop spill and drop files so a later re-enable cannot HasRange a
+         * range that skipped bytes while disabled. */
+        replSuffixLog(LL_NOTICE, "Replication suffix disabled: dropping on-disk files");
+        replSuffixDrop();
         return;
     }
 

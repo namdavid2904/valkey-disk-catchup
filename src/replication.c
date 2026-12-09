@@ -337,14 +337,15 @@ const char *catchupDecisionName(catchupDecision d) {
 /* True if the on-disk suffix covers offset for the current history. */
 int replSuffixHasRange(long long offset) {
     if (replSuffixContains(server.replid, offset)) return 1;
+    /* Previous id: same window as the PSYNC history check. */
     if (server.second_replid_offset >= 0 &&
         memcmp(server.replid2, server.replid, CONFIG_RUN_ID_SIZE) != 0 &&
-        replSuffixContains(server.replid2, offset))
+        offset <= server.second_replid_offset && replSuffixContains(server.replid2, offset))
         return 1;
     return 0;
 }
 
-/* PR3 wires Serve; until then DISK decisions fall through to FULL. */
+/* Serve is not wired yet; DISK decisions fall through to FULL. */
 int replSuffixServe(client *c, long long offset) {
     UNUSED(c);
     UNUSED(offset);

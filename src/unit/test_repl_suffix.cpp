@@ -215,6 +215,27 @@ TEST_F(ReplSuffixTest, QueueFullThenGapInvalidatesInflight) {
     EXPECT_EQ(4, replSuffixLength());
 }
 
+/* Commit must not ftruncate away later BIO chunks (would zero-fill on extend). */
+TEST_F(ReplSuffixTest, CommitKeepsPendingBytesOnDisk) {
+    server.repl_suffix_max_bytes = 1024;
+    replSuffixShutdown();
+    replSuffixInit();
+    replSuffixSpillSetSyncForTest(0);
+    replSuffixSpillSetDeferBioForTest(1);
+
+    ASSERT_EQ(C_OK, replSuffixSpill(ID_A, 0, "AAAA", 4));
+    ASSERT_EQ(C_OK, replSuffixSpill(ID_A, 4, "BBBB", 4));
+    replSuffixSpillCompleteDeferredForTest();
+    replSuffixSpillPoll();
+
+    EXPECT_EQ(0, replSuffixIsBroken());
+    EXPECT_EQ(8, replSuffixLength());
+    char buf[8];
+    memset(buf, 0, sizeof(buf));
+    EXPECT_EQ(4, replSuffixRead(ID_A, 4, buf, 4));
+    EXPECT_EQ(0, memcmp(buf, "BBBB", 4));
+}
+
 /* Feature on: sync spill past max-bytes must evict. */
 TEST_F(ReplSuffixTest, CapEnforcedOnSpillCommit) {
     server.repl_suffix_max_bytes = 10;
@@ -486,6 +507,57 @@ TEST_F(ReplSuffixTest, HasRangeSeesReplid2File) {
     EXPECT_TRUE(replSuffixContains(ID_A, 50));
     EXPECT_EQ(1, replSuffixHasRange(50));
     EXPECT_EQ(0, replSuffixHasRange(54));
+}
+
+/* replid2 offers must respect second_replid_offset like PSYNC history. */
+TEST_F(ReplSuffixTest, HasRangeRespectsSecondReplidOffset) {
+    memcpy(server.replid, ID_B, CONFIG_RUN_ID_SIZE + 1);
+    memcpy(server.replid2, ID_A, CONFIG_RUN_ID_SIZE + 1);
+    server.second_replid_offset = 100;
+    replSuffixShutdown();
+    replSuffixInit();
+
+    ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 90, "0123456789", 10)); /* 90..99 */
+    EXPECT_EQ(1, replSuffixHasRange(99));
+    EXPECT_EQ(0, replSuffixHasRange(100)); /* not in file */
+    /* Past the history handoff even if the file still holds bytes. */
+    server.second_replid_offset = 95;
+    EXPECT_EQ(1, replSuffixHasRange(95));
+    EXPECT_EQ(0, replSuffixHasRange(96));
+    char buf[4];
+    EXPECT_EQ(-1, replSuffixRead(ID_A, 96, buf, 1));
+}
+
+/* Gap advances the suffix base: holds below it must be dropped. */
+TEST_F(ReplSuffixTest, GapNotifiesHoldsBaseMoved) {
+    list *saved = server.catchup_holds;
+    server.catchup_holds = listCreate();
+    listSetFreeMethod(server.catchup_holds, zfree);
+    replHoldAdd("r:1", ID_A, 10); /* needs 11 → dropped when base moves to 100 */
+    replHoldAdd("r:2", ID_A, 99); /* needs 100 → kept (not strictly below base) */
+
+    ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 0, "abcd", 4));
+    ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 100, "zzzz", 4)); /* gap → base 100 */
+
+    EXPECT_EQ(1UL, listLength(server.catchup_holds));
+    EXPECT_EQ(100, replHoldsMinOffset());
+
+    listRelease(server.catchup_holds);
+    server.catchup_holds = saved;
+}
+
+/* Disable must drop files so re-enable cannot HasRange a skipped range. */
+TEST_F(ReplSuffixTest, DisableDropsFiles) {
+    ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 0, "abcd", 4));
+    std::string path = pathFor(ID_A);
+    EXPECT_EQ(0, access(path.c_str(), F_OK));
+
+    server.repl_suffix_max_bytes = 0;
+    replSuffixApplyMaxBytes();
+
+    EXPECT_NE(0, access(path.c_str(), F_OK));
+    EXPECT_FALSE(replSuffixContains(ID_A, 0));
+    EXPECT_EQ(0, replSuffixHasRange(0));
 }
 
 TEST_F(ReplSuffixTest, CapCountsBothFiles) {
