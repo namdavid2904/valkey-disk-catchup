@@ -101,13 +101,77 @@ else
     fail "no timeout message: $(tail -n 1 "$work/wait.out")"
 fi
 
-# A wait gives up only after WAIT_S full seconds, wherever in a second it starts. A primary that cannot start
-# never answers, so the wait for it runs out.
 ms() { python3 -c 'import time; print(time.time_ns() // 1000000)'; }
+
+# A server that exits at startup fails the run at once and says so, long before WAIT_S.
+t0=$(ms)
+BASE_PORT=$((port + 60)) WAIT_S=60 PRIMARY_ARGS=--no-such-config "$here/bench.sh" gap 1 >"$work/dead.out" 2>&1 || true
+waited=$(($(ms) - t0))
+if grep -q 'valkey-server on port .* exited' "$work/dead.out" && [ "$waited" -lt 30000 ]; then
+    pass "a server that exits at startup fails the run in $waited ms"
+else
+    fail "dead server: $waited ms, $(tail -n 1 "$work/dead.out")"
+fi
+
+# A server that exits later is caught the same way. The first sync waits the 5 s diskless delay, so the primary
+# is still being waited on when it is stopped.
+dport=$((port + 61))
+BASE_PORT=$dport DATASET_MB=1 WAIT_S=60 "$here/bench.sh" gap 1 >"$work/died.out" 2>&1 &
+bench=$!
+i=0
+until answers $((dport + 1)); do
+    i=$((i + 1))
+    [ "$i" -lt 200 ] || { fail "bench.sh never started its replica"; break; }
+    sleep 0.05
+done
+victim=$("$VALKEY_SRC/valkey-cli" -p "$dport" info server | tr -d '\r' | awk -F: '$1 == "process_id" { print $2 }')
+t0=$(ms)
+kill -KILL "$victim"
+wait "$bench" || true
+waited=$(($(ms) - t0))
+if grep -q "valkey-server on port $dport exited" "$work/died.out" && [ "$waited" -lt 30000 ]; then
+    pass "a server that exits mid-run fails the run in $waited ms"
+else
+    fail "dead primary: $waited ms, $(tail -n 1 "$work/died.out")"
+fi
+kept=$(sed -n 's/^bench.sh: its log is kept at //p' "$work/died.out")
+if [ -n "$kept" ] && [ -s "$kept" ]; then
+    pass "the log of a server that exited is kept"
+    rm -f "$kept"
+else
+    fail "no kept log: $(tail -n 1 "$work/died.out")"
+fi
+
+# A replica that exits during a steady run fails it: the figures would be for fewer replicas than asked for.
+sport=$((port + 70))
+BASE_PORT=$sport DATASET_MB=1 REPLICAS=1 WAIT_S=60 "$here/bench.sh" steady 200000 >"$work/steady.out" 2>&1 &
+bench=$!
+i=0
+until grep -q '^used_memory=' "$work/steady.out"; do
+    i=$((i + 1))
+    [ "$i" -lt 400 ] || { fail "bench.sh steady never started its benchmark"; break; }
+    sleep 0.05
+done
+kill -KILL "$("$VALKEY_SRC/valkey-cli" -p $((sport + 1)) info server | tr -d '\r' | awk -F: '$1 == "process_id" { print $2 }')"
+code=0
+wait "$bench" || code=$?
+if [ "$code" != 0 ] && grep -q "valkey-server on port $((sport + 1)) exited" "$work/steady.out"; then
+    pass "a replica that exits during a steady run fails it"
+else
+    fail "steady with a dead replica exited $code: $(tail -n 1 "$work/steady.out")"
+fi
+rm -f "$(sed -n 's/^bench.sh: its log is kept at //p' "$work/steady.out")"
+
+# A wait gives up only after WAIT_S full seconds, wherever in a second it starts. A server that runs but never
+# answers makes the wait for it run out.
+mkdir "$work/mute"
+ln -s "$VALKEY_SRC/valkey-cli" "$work/mute/valkey-cli"
+printf '#!/bin/sh\nexec sleep 30\n' >"$work/mute/valkey-server"
+chmod +x "$work/mute/valkey-server"
 short=""
 for _ in 1 2 3; do
     t0=$(ms)
-    BASE_PORT=$((port + 50)) WAIT_S=1 PRIMARY_ARGS=--no-such-config "$here/bench.sh" gap 1 >"$work/early.out" 2>&1 || true
+    VALKEY_SRC="$work/mute" BASE_PORT=$((port + 50)) WAIT_S=1 "$here/bench.sh" gap 1 >"$work/early.out" 2>&1 || true
     waited=$(($(ms) - t0))
     grep -q 'gave up after 1s waiting for valkey-server on port' "$work/early.out" || fail "no timeout message: $(tail -n 1 "$work/early.out")"
     [ "$waited" -ge 1000 ] || short="$short $waited"

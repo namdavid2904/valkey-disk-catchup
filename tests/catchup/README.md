@@ -122,9 +122,12 @@ exists, that every column of the `gap` row is described above, that
 `bench.sh` rejects any command but `gap` and `steady`, refuses a port
 something already answers on, exits 143 on SIGTERM without leaving servers
 behind, gives up on a stuck wait after `WAIT_S` and names what it waited for,
-waits at least `WAIT_S` before giving up, reports at least the gap once per
-replica in `repl_out_bytes`, and gives numeric timings without GNU `date`.
+fails at once and names the server when one exits, at startup or mid-run,
+keeps that server's log, fails a `steady` run that lost a replica,
+waits at least `WAIT_S` before giving up on one that runs, reports at least
+the gap once per replica in `repl_out_bytes`, and gives numeric timings
+without GNU `date`.
 Run it with the same `VALKEY_SRC`; on a DISK build add `TEST_BACKLOG=1mb` so
 the byte check takes the disk path. It uses ports `TEST_PORT` (default
-21700) to `TEST_PORT` + 51 and stops if something already answers on
+21700) to `TEST_PORT` + 71 and stops if something already answers on
 `TEST_PORT`.
