@@ -46,8 +46,8 @@ typedef struct {
     char path[PATH_MAX];
     char replid[CONFIG_RUN_ID_SIZE + 1];
     long long base_offset;
-    long long payload_len;  /* committed visible length */
-    long long pending_len;  /* in-flight BIO spill bytes not yet committed */
+    long long payload_len; /* committed visible length */
+    long long pending_len; /* in-flight BIO spill bytes not yet committed */
     int open;
 } replSuffixFile;
 
@@ -59,7 +59,7 @@ typedef struct replSuffixSpillChunk {
     long long file_off;
     size_t len;
     char *data;
-    uint64_t epoch;
+    _Atomic uint64_t epoch; /* 0 = invalidated (gap / drop); BIO must not write */
     _Atomic int done;
     int status; /* C_OK / C_ERR after BIO */
     struct replSuffixSpillChunk *next;
@@ -77,12 +77,14 @@ static struct {
     uint64_t spill_epoch;
     replSuffixSpillChunk *spill_inflight; /* main-thread list */
     int spill_sync;                       /* unit tests: Append on caller thread */
+    int spill_defer_bio;                  /* unit tests: skip BIO submit */
 } suffix;
 
 #define REPL_SUFFIX_SPILL_QUEUE_MAX (16 * 1024 * 1024)
 
 static void replSuffixSpillCancelAll(void);
 static void replSuffixSpillChunkFree(replSuffixSpillChunk *chunk);
+static void replSuffixEnforceCap(void);
 
 /* -------------------- helpers -------------------- */
 
@@ -538,6 +540,7 @@ void replSuffixInit(void) {
         suffix.files[i].base_offset = -1;
     }
     suffix.ready = 1;
+    suffix.spill_epoch = 1; /* 0 reserved: chunk invalidated (gap / drop) */
 
     /* Disabled: no mkdir / no open / no unclean GC (stock path). */
     if (server.repl_suffix_max_bytes == 0) return;
@@ -613,16 +616,16 @@ int replSuffixContains(const char *replid, long long offset) {
     return offset >= f->base_offset && offset < f->base_offset + f->payload_len;
 }
 
-long long replSuffixRead(const char *replid, long long offset, char *buf, long long len) {
-    if (!suffix.ready || replSuffixDisabled() || !replid || !buf || len <= 0) return -1;
-    replSuffixFile *f = replSuffixFind(replid);
+/* Strict read from one open file. Same return conventions as replSuffixRead. */
+static long long replSuffixReadFile(replSuffixFile *f, long long offset, char *buf, long long len) {
+    long long available, toread, file_off;
+
     if (!f || !f->open) return -1;
     if (offset < f->base_offset) return -1;
     if (offset >= f->base_offset + f->payload_len) return 0;
 
-    long long available = (f->base_offset + f->payload_len) - offset;
-    long long toread = len < available ? len : available;
-    long long file_off;
+    available = (f->base_offset + f->payload_len) - offset;
+    toread = len < available ? len : available;
     if (!replSuffixSeekPayload(f, offset, &file_off)) return -1;
     if (!replSuffixReadFully(f->fd, buf, (size_t)toread, file_off)) {
         replSuffixMarkBroken();
@@ -631,8 +634,56 @@ long long replSuffixRead(const char *replid, long long offset, char *buf, long l
     return toread;
 }
 
+long long replSuffixRead(const char *replid, long long offset, char *buf, long long len) {
+    long long n;
+
+    if (!suffix.ready || replSuffixDisabled() || !replid || !buf || len <= 0) return -1;
+
+    /* Prefer the caller's id when it covers the offset. */
+    if (replSuffixContains(replid, offset)) return replSuffixReadFile(replSuffixFind(replid), offset, buf, len);
+
+    /* After failover, trim spills under server.replid only (one copy; cap-safe).
+     * HasRange already searches both history files by offset. Read must too when
+     * the claimed id is still in the current history set — otherwise DISK decide
+     * succeeds and Serve/Read(replid2) misses bytes that live under replid. */
+    if (!replSuffixIdIsCurrent(replid)) return -1;
+
+    if (memcmp(replid, server.replid, CONFIG_RUN_ID_SIZE) != 0 &&
+        replSuffixContains(server.replid, offset)) {
+        return replSuffixReadFile(replSuffixFind(server.replid), offset, buf, len);
+    }
+    if (server.second_replid_offset >= 0 &&
+        memcmp(server.replid2, server.replid, CONFIG_RUN_ID_SIZE) != 0 &&
+        memcmp(replid, server.replid2, CONFIG_RUN_ID_SIZE) != 0 &&
+        replSuffixContains(server.replid2, offset)) {
+        return replSuffixReadFile(replSuffixFind(server.replid2), offset, buf, len);
+    }
+
+    /* Claimed file may exist but not cover offset: preserve EOF vs missing. */
+    n = replSuffixReadFile(replSuffixFind(replid), offset, buf, len);
+    return n;
+}
+
+/* Drop reservations for in-flight BIO chunks of one replid. Gap / empty-current
+ * is a policy reset, not I/O failure — do not MarkBroken when those jobs finish. */
+static void replSuffixInvalidateInflightForReplid(const char *replid) {
+    replSuffixSpillChunk *chunk = suffix.spill_inflight;
+    while (chunk) {
+        uint64_t ep = atomic_load_explicit(&chunk->epoch, memory_order_relaxed);
+        if (ep != 0 && memcmp(chunk->replid, replid, CONFIG_RUN_ID_SIZE) == 0) {
+            if (suffix.spill_pending_bytes >= chunk->len) suffix.spill_pending_bytes -= chunk->len;
+            /* Release so BIO sees 0 before we truncate / reuse the file. */
+            atomic_store_explicit(&chunk->epoch, 0, memory_order_release);
+        }
+        chunk = chunk->next;
+    }
+}
+
 /* Empty the current file and adopt offset as the new base (gap / restart). */
 static int replSuffixEmptyCurrent(replSuffixFile *f, long long offset) {
+    /* Invalidate before truncate so late BIO completions cannot commit or
+     * trip MarkBroken on a deliberate reset. */
+    replSuffixInvalidateInflightForReplid(f->replid);
     f->payload_len = 0;
     f->pending_len = 0;
     f->base_offset = offset;
@@ -697,6 +748,7 @@ int replSuffixAppend(const char *replid, long long offset, const char *data, siz
     }
 
     if (!replSuffixCommitLength(f, len)) return C_ERR;
+    replSuffixEnforceCap();
     return C_OK;
 }
 
@@ -711,6 +763,18 @@ void replSuffixSpillSetSyncForTest(int on) {
     suffix.spill_sync = on ? 1 : 0;
 }
 
+void replSuffixSpillSetDeferBioForTest(int on) {
+    suffix.spill_defer_bio = on ? 1 : 0;
+}
+
+void replSuffixSpillCompleteDeferredForTest(void) {
+    replSuffixSpillChunk *chunk = suffix.spill_inflight;
+    while (chunk) {
+        if (!atomic_load_explicit(&chunk->done, memory_order_acquire)) replSuffixBioWrite(chunk);
+        chunk = chunk->next;
+    }
+}
+
 size_t replSuffixSpillPending(void) {
     return suffix.spill_pending_bytes;
 }
@@ -718,8 +782,20 @@ size_t replSuffixSpillPending(void) {
 /* Called from BIO worker: write payload bytes; main commits via SpillPoll. */
 void replSuffixBioWrite(void *chunk_ptr) {
     replSuffixSpillChunk *chunk = chunk_ptr;
-    int fd = open(chunk->path, O_RDWR);
+    int fd;
+
+    /* Gap/drop may invalidate before or while we run — do not touch the file. */
+    if (atomic_load_explicit(&chunk->epoch, memory_order_acquire) == 0) {
+        chunk->status = C_ERR;
+        atomic_store_explicit(&chunk->done, 1, memory_order_release);
+        return;
+    }
+
+    fd = open(chunk->path, O_RDWR);
     if (fd < 0) {
+        chunk->status = C_ERR;
+    } else if (atomic_load_explicit(&chunk->epoch, memory_order_acquire) == 0) {
+        close(fd);
         chunk->status = C_ERR;
     } else {
         if (pwrite(fd, chunk->data, chunk->len, chunk->file_off) != (ssize_t)chunk->len)
@@ -740,10 +816,11 @@ static void replSuffixSpillCancelAll(void) {
     replSuffixSpillChunk *chunk = suffix.spill_inflight;
     suffix.spill_pending_bytes = 0;
     suffix.spill_epoch++;
+    if (suffix.spill_epoch == 0) suffix.spill_epoch = 1; /* 0 = invalidated */
     for (int i = 0; i < REPL_SUFFIX_MAX_FILES; i++) suffix.files[i].pending_len = 0;
     while (chunk) {
         /* Invalidate commits; Poll frees each chunk once BIO sets done. */
-        chunk->epoch = 0;
+        atomic_store_explicit(&chunk->epoch, 0, memory_order_release);
         chunk = chunk->next;
     }
 }
@@ -758,7 +835,8 @@ int replSuffixSpill(const char *replid, long long offset, const char *data, size
     if (!replid || !data || len == 0) return C_ERR;
 
     limit = replSuffixSpillQueueLimit();
-    if (len > limit || suffix.spill_pending_bytes + len > limit) return C_ERR;
+    /* One chunk larger than the bound is always skipped (sync or async). */
+    if (len > limit) return C_ERR;
 
     f = replSuffixFind(replid);
     if (!f) {
@@ -770,7 +848,10 @@ int replSuffixSpill(const char *replid, long long offset, const char *data, size
     }
     if (suffix.spill_sync) return replSuffixAppend(replid, offset, data, len);
 
+    /* Gap empty-current may drop this id's pending before we judge queue room. */
     if (!replSuffixPrepareContiguous(f, offset)) return C_ERR;
+
+    if (suffix.spill_pending_bytes + len > limit) return C_ERR;
 
     chunk = zcalloc(sizeof(*chunk));
     if (!chunk) return C_ERR;
@@ -785,16 +866,24 @@ int replSuffixSpill(const char *replid, long long offset, const char *data, size
     chunk->offset = offset;
     chunk->file_off = replSuffixPayloadFileOff(f->payload_len + f->pending_len);
     chunk->len = len;
-    chunk->epoch = suffix.spill_epoch;
+    atomic_store_explicit(&chunk->epoch, suffix.spill_epoch, memory_order_relaxed);
     atomic_store_explicit(&chunk->done, 0, memory_order_relaxed);
     chunk->status = C_ERR;
 
     f->pending_len += (long long)len;
     suffix.spill_pending_bytes += len;
-    chunk->next = suffix.spill_inflight;
-    suffix.spill_inflight = chunk;
+    /* FIFO: Poll must commit in offset order when several chunks finish in one
+     * pass. Prepend would MarkBroken on the later chunk first. */
+    chunk->next = NULL;
+    if (!suffix.spill_inflight) {
+        suffix.spill_inflight = chunk;
+    } else {
+        replSuffixSpillChunk *tail = suffix.spill_inflight;
+        while (tail->next) tail = tail->next;
+        tail->next = chunk;
+    }
 
-    bioCreateReplSuffixSpillJob(chunk);
+    if (!suffix.spill_defer_bio) bioCreateReplSuffixSpillJob(chunk);
     return C_OK;
 }
 
@@ -803,30 +892,33 @@ void replSuffixSpillPoll(void) {
 
     while (*pp) {
         replSuffixSpillChunk *chunk = *pp;
+        uint64_t ep;
+
         if (!atomic_load_explicit(&chunk->done, memory_order_acquire)) {
             pp = &chunk->next;
             continue;
         }
         *pp = chunk->next;
 
-        if (chunk->epoch != 0 && chunk->epoch == suffix.spill_epoch && chunk->status == C_OK &&
-            !suffix.broken) {
+        ep = atomic_load_explicit(&chunk->epoch, memory_order_relaxed);
+        if (ep != 0 && ep == suffix.spill_epoch && chunk->status == C_OK && !suffix.broken) {
             replSuffixFile *f = replSuffixFind(chunk->replid);
             if (f && f->open && chunk->offset == f->base_offset + f->payload_len) {
-                if (!replSuffixCommitLength(f, chunk->len)) {
-                    /* broken already marked */
+                if (replSuffixCommitLength(f, chunk->len)) {
+                    replSuffixEnforceCap();
                 }
             } else {
+                /* Still-valid epoch but cannot commit: real desync, not a gap reset. */
                 replSuffixMarkBroken();
             }
             if (suffix.spill_pending_bytes >= chunk->len) suffix.spill_pending_bytes -= chunk->len;
-        } else if (chunk->epoch != 0 && chunk->epoch == suffix.spill_epoch) {
+        } else if (ep != 0 && ep == suffix.spill_epoch) {
             replSuffixMarkBroken();
             if (suffix.spill_pending_bytes >= chunk->len) suffix.spill_pending_bytes -= chunk->len;
             replSuffixFile *f = replSuffixFind(chunk->replid);
             if (f && f->pending_len >= (long long)chunk->len) f->pending_len -= (long long)chunk->len;
         }
-        /* epoch 0 or stale: Drop already accounted pending; just free. */
+        /* epoch 0 or stale: gap/Drop already dropped pending; just free. */
         replSuffixSpillChunkFree(chunk);
     }
 }
@@ -878,10 +970,19 @@ long long replSuffixEvictOldest(long long need_bytes) {
     return f->base_offset != old_base ? f->base_offset : -1;
 }
 
-/* Apply a CONFIG change to repl-suffix-max-bytes: enable/disable/shrink. */
-void replSuffixApplyMaxBytes(void) {
+static void replSuffixEnforceCap(void) {
     long long new_base;
 
+    if (server.repl_suffix_max_bytes <= 0 || suffix.broken) return;
+    while (replSuffixTotalLength() > server.repl_suffix_max_bytes) {
+        new_base = replSuffixEvictOldest(0);
+        if (new_base < 0) break;
+        replHoldsSuffixBaseMoved(new_base);
+    }
+}
+
+/* Apply a CONFIG change to repl-suffix-max-bytes: enable/disable/shrink. */
+void replSuffixApplyMaxBytes(void) {
     if (!suffix.ready) return;
 
     if (server.repl_suffix_max_bytes == 0) {
@@ -895,9 +996,7 @@ void replSuffixApplyMaxBytes(void) {
         replSuffixOpenCurrentHistory();
     }
 
-    while ((new_base = replSuffixEvictOldest(0)) != -1) {
-        replHoldsSuffixBaseMoved(new_base);
-    }
+    replSuffixEnforceCap();
 }
 
 void replSuffixPinMin(long long offset) {

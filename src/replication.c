@@ -648,7 +648,9 @@ void incrementalTrimReplicationBacklog(size_t max_blocks) {
         raxRemove(server.repl_backlog->blocks_index, (unsigned char *)&encoded_offset, sizeof(uint64_t), NULL);
 
         /* Spill bytes holds still need before the block is freed. max-bytes 0
-         * skips this entirely (stock path: one integer check, no holds walk). */
+         * skips this entirely (stock path: one integer check, no holds walk).
+         * Always spill under server.replid (one copy; cap counts both files).
+         * replid2 reconnects find those bytes via HasRange/Read history fallback. */
         if (server.repl_suffix_max_bytes != 0) {
             long long hold_min = replHoldsMinOffset();
             if (hold_min >= 0) {

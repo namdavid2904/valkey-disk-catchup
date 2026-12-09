@@ -55,6 +55,7 @@ class ReplSuffixTest : public ::testing::Test {
     }
 
     void TearDown() override {
+        replSuffixSpillCompleteDeferredForTest();
         replSuffixSpillPoll();
         replSuffixDrop();
         replSuffixShutdown();
@@ -157,6 +158,165 @@ TEST_F(ReplSuffixTest, SpillSyncAndQueueBound) {
     EXPECT_EQ(11, replSuffixLength());
 }
 
+/* Feature on: gap while a spill chunk is in flight must not MarkBroken. */
+TEST_F(ReplSuffixTest, GapInvalidatesInflightSpill) {
+    server.repl_suffix_max_bytes = 1024;
+    replSuffixShutdown();
+    replSuffixInit();
+    replSuffixSpillSetSyncForTest(0);
+    replSuffixSpillSetDeferBioForTest(1);
+
+    ASSERT_EQ(C_OK, replSuffixSpill(ID_A, 0, "aaaa", 4));
+    EXPECT_EQ(4u, replSuffixSpillPending());
+    EXPECT_EQ(0, replSuffixLength()); /* not committed yet */
+
+    /* Gap: empty-current invalidates the pending chunk, then queues new bytes. */
+    ASSERT_EQ(C_OK, replSuffixSpill(ID_A, 20, "xxxx", 4));
+    EXPECT_EQ(20, replSuffixBaseOffset());
+
+    replSuffixSpillCompleteDeferredForTest();
+    replSuffixSpillPoll();
+
+    EXPECT_EQ(0, replSuffixIsBroken());
+    EXPECT_EQ(0u, replSuffixSpillPending());
+    EXPECT_EQ(20, replSuffixBaseOffset());
+    EXPECT_EQ(4, replSuffixLength());
+    EXPECT_FALSE(replSuffixContains(ID_A, 0));
+    EXPECT_TRUE(replSuffixContains(ID_A, 20));
+
+    char buf[8];
+    memset(buf, 0, sizeof(buf));
+    EXPECT_EQ(4, replSuffixRead(ID_A, 20, buf, sizeof(buf)));
+    EXPECT_STREQ("xxxx", buf);
+}
+
+/* Queue-full skip then later gap with in-flight: still must not MarkBroken. */
+TEST_F(ReplSuffixTest, QueueFullThenGapInvalidatesInflight) {
+    server.repl_suffix_max_bytes = 100;
+    replSuffixShutdown();
+    replSuffixInit();
+    replSuffixSpillSetSyncForTest(0);
+    replSuffixSpillSetDeferBioForTest(1);
+
+    std::vector<char> a(50, 'a');
+    std::vector<char> b(50, 'b');
+    ASSERT_EQ(C_OK, replSuffixSpill(ID_A, 0, a.data(), a.size()));
+    ASSERT_EQ(C_OK, replSuffixSpill(ID_A, 50, b.data(), b.size()));
+    EXPECT_EQ(100u, replSuffixSpillPending());
+    EXPECT_EQ(C_ERR, replSuffixSpill(ID_A, 100, "x", 1)); /* skip-on-full */
+
+    ASSERT_EQ(C_OK, replSuffixSpill(ID_A, 200, "zzzz", 4)); /* gap reset */
+    replSuffixSpillCompleteDeferredForTest();
+    replSuffixSpillPoll();
+
+    EXPECT_EQ(0, replSuffixIsBroken());
+    EXPECT_EQ(0u, replSuffixSpillPending());
+    EXPECT_EQ(200, replSuffixBaseOffset());
+    EXPECT_EQ(4, replSuffixLength());
+}
+
+/* Feature on: sync spill past max-bytes must evict. */
+TEST_F(ReplSuffixTest, CapEnforcedOnSpillCommit) {
+    server.repl_suffix_max_bytes = 10;
+    replSuffixShutdown();
+    replSuffixInit();
+    replSuffixSpillSetSyncForTest(1);
+
+    ASSERT_EQ(C_OK, replSuffixSpill(ID_A, 0, "0123456789", 10));
+    EXPECT_EQ(10, replSuffixLength());
+
+    ASSERT_EQ(C_OK, replSuffixSpill(ID_A, 10, "ABCDE", 5));
+    EXPECT_LE(replSuffixLength(), 10);
+    EXPECT_EQ(0, replSuffixIsBroken());
+    EXPECT_TRUE(replSuffixContains(ID_A, replSuffixBaseOffset()));
+    EXPECT_FALSE(replSuffixContains(ID_A, 0));
+}
+
+/* Feature on: async commit path also enforces the cap.
+ * Queue bound is min(16MiB, max-bytes), so commit the first chunk before
+ * queueing more past the cap. */
+TEST_F(ReplSuffixTest, CapEnforcedOnAsyncSpillPoll) {
+    server.repl_suffix_max_bytes = 10;
+    replSuffixShutdown();
+    replSuffixInit();
+    replSuffixSpillSetSyncForTest(0);
+    replSuffixSpillSetDeferBioForTest(1);
+
+    ASSERT_EQ(C_OK, replSuffixSpill(ID_A, 0, "01234567", 8));
+    replSuffixSpillCompleteDeferredForTest();
+    replSuffixSpillPoll();
+    EXPECT_EQ(8, replSuffixLength());
+
+    ASSERT_EQ(C_OK, replSuffixSpill(ID_A, 8, "ABCDE", 5));
+    replSuffixSpillCompleteDeferredForTest();
+    replSuffixSpillPoll();
+
+    EXPECT_EQ(0, replSuffixIsBroken());
+    EXPECT_EQ(0u, replSuffixSpillPending());
+    EXPECT_LE(replSuffixLength(), 10);
+    EXPECT_FALSE(replSuffixContains(ID_A, 0));
+}
+
+/* BIO write failure (missing file) → broken, not a silent success. */
+TEST_F(ReplSuffixTest, BioWriteFailureMarksBroken) {
+    server.repl_suffix_max_bytes = 1024;
+    replSuffixShutdown();
+    replSuffixInit();
+    replSuffixSpillSetSyncForTest(0);
+    replSuffixSpillSetDeferBioForTest(1);
+
+    ASSERT_EQ(C_OK, replSuffixSpill(ID_A, 0, "abcd", 4));
+    ASSERT_EQ(0, unlink(pathFor(ID_A).c_str()));
+
+    replSuffixSpillCompleteDeferredForTest();
+    replSuffixSpillPoll();
+
+    EXPECT_NE(0, replSuffixIsBroken());
+    EXPECT_EQ(0u, replSuffixSpillPending());
+}
+
+/* Drop while chunks are deferred: pending cleared, no broken on late complete. */
+TEST_F(ReplSuffixTest, DropInvalidatesDeferredSpill) {
+    server.repl_suffix_max_bytes = 1024;
+    replSuffixShutdown();
+    replSuffixInit();
+    replSuffixSpillSetSyncForTest(0);
+    replSuffixSpillSetDeferBioForTest(1);
+
+    ASSERT_EQ(C_OK, replSuffixSpill(ID_A, 0, "abcd", 4));
+    EXPECT_EQ(4u, replSuffixSpillPending());
+    replSuffixDrop();
+    EXPECT_EQ(0u, replSuffixSpillPending());
+
+    replSuffixSpillCompleteDeferredForTest();
+    replSuffixSpillPoll();
+    EXPECT_EQ(0, replSuffixIsBroken());
+}
+
+/* H: trim spills under primary id only; Read(replid2) still finds bytes. */
+TEST_F(ReplSuffixTest, ReadFallsBackAcrossHistoryIds) {
+    memcpy(server.replid, ID_B, CONFIG_RUN_ID_SIZE + 1);
+    memcpy(server.replid2, ID_A, CONFIG_RUN_ID_SIZE + 1);
+    server.second_replid_offset = 500;
+    replSuffixShutdown();
+    replSuffixInit();
+    replSuffixSpillSetSyncForTest(1);
+
+    /* Same as trim: always spill server.replid (ID_B). */
+    ASSERT_EQ(C_OK, replSuffixSpill(server.replid, 100, "hello", 5));
+    EXPECT_TRUE(replSuffixContains(ID_B, 100));
+    EXPECT_FALSE(replSuffixContains(ID_A, 100)); /* Contains stays strict */
+    EXPECT_EQ(1, replSuffixHasRange(100));
+
+    char buf[8];
+    memset(buf, 0, sizeof(buf));
+    EXPECT_EQ(5, replSuffixRead(ID_A, 100, buf, sizeof(buf)));
+    EXPECT_STREQ("hello", buf);
+
+    /* Foreign id must not see history bytes. */
+    static const char *ID_C = "cccccccccccccccccccccccccccccccccccccccc";
+    EXPECT_EQ(-1, replSuffixRead(ID_C, 100, buf, sizeof(buf)));
+}
 
 TEST_F(ReplSuffixTest, TornFileUnlinkedOnOpen) {
     ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 50, "payload-data", 12));
@@ -311,6 +471,21 @@ TEST_F(ReplSuffixTest, HasRangeReflectsContains) {
     EXPECT_EQ(1, replSuffixHasRange(103));
     EXPECT_EQ(0, replSuffixHasRange(104));
     EXPECT_EQ(0, replSuffixHasRange(99));
+}
+
+/* HasRange must see offsets that live only on the replid2 file. */
+TEST_F(ReplSuffixTest, HasRangeSeesReplid2File) {
+    memcpy(server.replid, ID_B, CONFIG_RUN_ID_SIZE + 1);
+    memcpy(server.replid2, ID_A, CONFIG_RUN_ID_SIZE + 1);
+    server.second_replid_offset = 1000;
+    replSuffixShutdown();
+    replSuffixInit();
+
+    ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 50, "wxyz", 4));
+    EXPECT_FALSE(replSuffixContains(ID_B, 50));
+    EXPECT_TRUE(replSuffixContains(ID_A, 50));
+    EXPECT_EQ(1, replSuffixHasRange(50));
+    EXPECT_EQ(0, replSuffixHasRange(54));
 }
 
 TEST_F(ReplSuffixTest, CapCountsBothFiles) {

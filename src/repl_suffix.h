@@ -44,16 +44,21 @@ int replSuffixSpill(const char *replid, long long offset, const char *data, size
 void replSuffixSpillPoll(void);
 size_t replSuffixSpillPending(void);
 
-/* Unit-test helper: when set, Spill appends synchronously (no BIO). */
+/* Unit-test helpers: sync Append, or queue without BIO then complete later. */
 void replSuffixSpillSetSyncForTest(int on);
+void replSuffixSpillSetDeferBioForTest(int on);
+void replSuffixSpillCompleteDeferredForTest(void);
 
 /* BIO worker entry: write one spill chunk's payload (see bio.c). */
 void replSuffixBioWrite(void *chunk);
 
-/* True if a usable suffix covers offset for the given replication id. */
+/* True if that replid's file covers offset (strict; no cross-id fallback). */
 int replSuffixContains(const char *replid, long long offset);
 
-/* Copy up to len bytes starting at offset into buf. See return conventions. */
+/* Copy up to len bytes starting at offset into buf. See return conventions.
+ * When replid is in the current history set but its file misses the offset,
+ * falls back to the other history file (post-failover spill lives under
+ * server.replid only — avoids double-counting the cap). */
 long long replSuffixRead(const char *replid, long long offset, char *buf, long long len);
 
 /* Append contiguous stream bytes that begin at offset. C_OK / C_ERR. */
