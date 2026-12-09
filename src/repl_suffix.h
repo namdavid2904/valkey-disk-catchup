@@ -16,25 +16,49 @@
  * - Empty holds => nothing is spilled.
  * - Payload bytes are exact replication stream bytes (same as replBufBlock).
  * - A torn or corrupt file is deleted on open; missing range means FULL.
+ * - Files are kept across restart only after a clean shutdown; unclean → unlink.
  * - Cap eviction deletes the oldest contiguous prefix only; never punch holes.
  * - repl-suffix-max-bytes 0 disables the feature (no spill, contains is false).
  *
  * Return conventions for read:
  * - >0  number of bytes copied into buf
- * -  0  no more suffix bytes at this offset (caller may attach to the backlog)
+ * -  0  suffix EOF at this offset only (not "safe to attach to backlog";
+ *       Serve owns continuity vs the in-memory backlog)
  * - -1  missing, broken, or disabled
  */
 
 void replSuffixInit(void);
 void replSuffixShutdown(void);
 
+/* After loadDataFromDisk restores replid/replid2: reopen those files, unlink
+ * orphans, and free in-memory slots outside the current history set. */
+void replSuffixAfterLoad(void);
+
 /* Discard all suffix state and on-disk files for the current history. */
 void replSuffixDrop(void);
 
-/* True if a usable suffix covers offset for the given replication id. */
+/* Copy trimmed backlog bytes into the spill queue for BIO append.
+ * Fast-path: max-bytes 0 → C_ERR with no work. Queue full → C_ERR (skip).
+ * Apply BIO completions on the main thread via replSuffixSpillPoll(). */
+int replSuffixSpill(const char *replid, long long offset, const char *data, size_t len);
+void replSuffixSpillPoll(void);
+size_t replSuffixSpillPending(void);
+
+/* Unit-test helpers: sync Append, or queue without BIO then complete later. */
+void replSuffixSpillSetSyncForTest(int on);
+void replSuffixSpillSetDeferBioForTest(int on);
+void replSuffixSpillCompleteDeferredForTest(void);
+
+/* BIO worker entry: write one spill chunk's payload (see bio.c). */
+void replSuffixBioWrite(void *chunk);
+
+/* True if that replid's file covers offset (strict; no cross-id fallback). */
 int replSuffixContains(const char *replid, long long offset);
 
-/* Copy up to len bytes starting at offset into buf. See return conventions. */
+/* Copy up to len bytes starting at offset into buf. See return conventions.
+ * When replid is in the current history set but its file misses the offset,
+ * falls back to the other history file (post-failover spill lives under
+ * server.replid only — avoids double-counting the cap). */
 long long replSuffixRead(const char *replid, long long offset, char *buf, long long len);
 
 /* Append contiguous stream bytes that begin at offset. C_OK / C_ERR. */
@@ -53,5 +77,8 @@ void replSuffixUnpin(long long offset);
 long long replSuffixBaseOffset(void); /* -1 if none */
 long long replSuffixLength(void);     /* payload bytes; 0 if none */
 int replSuffixIsBroken(void);         /* non-zero after unrecoverable I/O */
+
+/* CONFIG SET repl-suffix-max-bytes apply: enable/open, shrink+notify holds. */
+void replSuffixApplyMaxBytes(void);
 
 #endif
