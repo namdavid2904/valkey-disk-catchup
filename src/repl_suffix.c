@@ -160,19 +160,39 @@ static void replSuffixDecodeIndexEntry(const unsigned char *buf, replSuffixIndex
     e->file_offset = intrev64ifbe(fileoff);
 }
 
+/* "/suffix-" + 40-char replid + ".dat" + NUL */
+#define REPL_SUFFIX_NAME_LEN (8 + CONFIG_RUN_ID_SIZE + 4 + 1)
+
 static int replSuffixResolveDir(char *buf, size_t buflen) {
+    /* Leave room so replSuffixPathFor can append the filename. */
+    if (buflen <= REPL_SUFFIX_NAME_LEN) return 0;
+    size_t lim = buflen - REPL_SUFFIX_NAME_LEN;
+
     if (server.repl_suffix_dir && server.repl_suffix_dir[0]) {
-        if (snprintf(buf, buflen, "%s", server.repl_suffix_dir) >= (int)buflen) return 0;
+        size_t n = strlen(server.repl_suffix_dir);
+        if (n == 0 || n >= lim) return 0;
+        memcpy(buf, server.repl_suffix_dir, n + 1);
         return 1;
     }
     char cwd[PATH_MAX];
     if (getcwd(cwd, sizeof(cwd)) == NULL) return 0;
-    if (snprintf(buf, buflen, "%s/repl-suffix", cwd) >= (int)buflen) return 0;
+    size_t cwdlen = strlen(cwd);
+    /* cwd + "/repl-suffix" */
+    if (cwdlen + 12 >= lim) return 0;
+    memcpy(buf, cwd, cwdlen);
+    memcpy(buf + cwdlen, "/repl-suffix", 13);
     return 1;
 }
 
-static void replSuffixPathFor(const char *dir, const char *replid, char *out, size_t outlen) {
-    snprintf(out, outlen, "%s/suffix-%s.dat", dir, replid);
+/* Build "<dir>/suffix-<replid>.dat". Returns 0 if it would not fit. */
+static int replSuffixPathFor(const char *dir, const char *replid, char *out, size_t outlen) {
+    size_t dirlen = strlen(dir);
+    if (dirlen + REPL_SUFFIX_NAME_LEN > outlen) return 0;
+    memcpy(out, dir, dirlen);
+    memcpy(out + dirlen, "/suffix-", 8);
+    memcpy(out + dirlen + 8, replid, CONFIG_RUN_ID_SIZE);
+    memcpy(out + dirlen + 8 + CONFIG_RUN_ID_SIZE, ".dat", 5); /* includes NUL */
+    return 1;
 }
 
 static void replSuffixFileReset(replSuffixFile *f) {
@@ -382,7 +402,7 @@ static replSuffixFile *replSuffixGetOrCreate(const char *replid, long long base_
     f->base_offset = -1;
     memcpy(f->replid, replid, CONFIG_RUN_ID_SIZE);
     f->replid[CONFIG_RUN_ID_SIZE] = '\0';
-    replSuffixPathFor(suffix.dir, replid, f->path, sizeof(f->path));
+    if (!replSuffixPathFor(suffix.dir, replid, f->path, sizeof(f->path))) return NULL;
 
     if (access(f->path, F_OK) == 0) {
         if (replSuffixOpenExisting(f)) return f;
@@ -433,7 +453,10 @@ static int replSuffixRewriteFrom(replSuffixFile *f, long long new_base) {
     if (drop <= 0) return 1;
     if (keep < 0) return 0;
 
-    snprintf(tmppath, sizeof(tmppath), "%s.tmp", f->path);
+    size_t pathlen = strlen(f->path);
+    if (pathlen + 4 >= sizeof(tmppath)) return 0; /* ".tmp" */
+    memcpy(tmppath, f->path, pathlen);
+    memcpy(tmppath + pathlen, ".tmp", 5);
     memset(&nf, 0, sizeof(nf));
     nf.fd = -1;
     memcpy(nf.replid, f->replid, sizeof(nf.replid));
@@ -508,15 +531,19 @@ void replSuffixInit(void) {
     if (server.replid[0]) {
         replSuffixFile *f = &suffix.files[0];
         memcpy(f->replid, server.replid, CONFIG_RUN_ID_SIZE + 1);
-        replSuffixPathFor(suffix.dir, f->replid, f->path, sizeof(f->path));
-        if (access(f->path, F_OK) == 0) (void)replSuffixOpenExisting(f);
+        if (replSuffixPathFor(suffix.dir, f->replid, f->path, sizeof(f->path)) &&
+            access(f->path, F_OK) == 0) {
+            (void)replSuffixOpenExisting(f);
+        }
     }
     if (server.replid2[0] && server.second_replid_offset >= 0 &&
         memcmp(server.replid2, server.replid, CONFIG_RUN_ID_SIZE) != 0) {
         replSuffixFile *f = &suffix.files[1];
         memcpy(f->replid, server.replid2, CONFIG_RUN_ID_SIZE + 1);
-        replSuffixPathFor(suffix.dir, f->replid, f->path, sizeof(f->path));
-        if (access(f->path, F_OK) == 0) (void)replSuffixOpenExisting(f);
+        if (replSuffixPathFor(suffix.dir, f->replid, f->path, sizeof(f->path)) &&
+            access(f->path, F_OK) == 0) {
+            (void)replSuffixOpenExisting(f);
+        }
     }
 }
 
