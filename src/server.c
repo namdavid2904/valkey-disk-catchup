@@ -32,6 +32,7 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 #include "server.h"
+#include "repl_fanout.h"
 #include "connection.h"
 #include "monotonic.h"
 #include "cluster.h"
@@ -1068,7 +1069,7 @@ static inline clientMemUsageBucket *getMemUsageBucket(size_t mem) {
 void updateClientMemoryUsage(client *c) {
     serverAssert(c->conn);
     size_t mem = getClientMemoryUsage(c, NULL);
-    int type = getClientType(c);
+    int type = c->flag.repl_catchup ? CLIENT_TYPE_REPLICA : getClientType(c);
     /* Now that we have the memory used by the client, remove the old
      * value from the old category, and add it back. */
     server.stat_clients_type_memory[c->last_memory_type] -= c->last_memory_usage;
@@ -1079,7 +1080,7 @@ void updateClientMemoryUsage(client *c) {
 }
 
 int clientEvictionAllowed(client *c) {
-    if (server.maxmemory_clients == 0 || c->flag.no_evict || c->flag.fake) {
+    if (server.maxmemory_clients == 0 || c->flag.no_evict || c->flag.fake || c->flag.repl_catchup) {
         return 0;
     }
     serverAssert(c->conn);
@@ -1935,6 +1936,8 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
          * wake them up ASAP. */
         if (listLength(server.clients_waiting_acks) && prev_fsynced_reploff != server.fsynced_reploff) dont_sleep = 1;
     }
+
+    if (catchupFanoutGroupCount()) catchupFanoutStep(getMonotonicUs());
 
     /* Handle writes with pending output buffers. */
     int client_writes = handleClientsWithPendingWrites();
@@ -2825,6 +2828,7 @@ void resetServerStats(void) {
     server.stat_active_time = 0;
     server.el_iteration_active = false;
     lazyfreeResetStats();
+    memset(&catchupStats, 0, sizeof(catchupStats));
 }
 
 /* Make the thread killable at any time, so that kill threads functions
@@ -4632,8 +4636,8 @@ int processCommand(client *c) {
 
     /* Prevent a replica from sending commands that access the keyspace.
      * The main objective here is to prevent abuse of client pause check
-     * from which replicas are exempt. */
-    if (c->flag.replica && (is_may_replicate_command || is_write_command || is_read_command)) {
+     * from which replicas are exempt. A replica catching up from disk is held to the same rules. */
+    if ((c->flag.replica || c->flag.repl_catchup) && (is_may_replicate_command || is_write_command || is_read_command)) {
         sds replica_err = sdsnew("Replica can't interact with the keyspace");
         rejectCommandSds(c, replica_err, 1);
         return C_OK;
@@ -4641,7 +4645,8 @@ int processCommand(client *c) {
 
     /* If the server is paused, block the client until the pause has ended. Replicas and slot
      * export clients are never paused to allow failover/slot migration to succeed. */
-    if (!c->flag.replica && (!c->slot_migration_job || isImportSlotMigrationJob(c->slot_migration_job)) &&
+    if (!c->flag.replica && !c->flag.repl_catchup &&
+        (!c->slot_migration_job || isImportSlotMigrationJob(c->slot_migration_job)) &&
         ((isPausedActions(PAUSE_ACTION_CLIENT_ALL)) || ((isPausedActions(PAUSE_ACTION_CLIENT_WRITE)) && is_may_replicate_command))) {
         blockPostponeClient(c);
         return C_OK;
@@ -4775,6 +4780,7 @@ static inline int isShutdownInitiated(void) {
  * need to wait for before shutting down. Returns 1 if we're ready to shut
  * down now. */
 int isReadyToShutdown(void) {
+    if (catchupFanoutGroupCount()) return 0;        /* A replica is still catching up from disk. */
     if (listLength(server.replicas) == 0) return 1; /* No replicas. */
 
     listIter li;
@@ -6624,6 +6630,15 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 replica_id++;
             }
         }
+        info = sdscatprintf(info,
+                            FMTARGS(
+                                "catchup_groups_in_progress:%lu\r\n", catchupFanoutGroupCount(),
+                                "catchup_disk_bytes_read:%lld\r\n", catchupStats.disk_bytes_read,
+                                "catchup_bytes_sent:%lld\r\n", catchupStats.bytes_sent,
+                                "catchup_shared_reads:%lld\r\n", catchupStats.groups,
+                                "catchup_waiters_coalesced:%lld\r\n", catchupStats.waiters_coalesced,
+                                "catchup_fallbacks:%lld\r\n", catchupStats.fallbacks,
+                                "catchup_stalls:%lld\r\n", catchupStats.stalls));
         info = sdscatprintf(
             info,
             FMTARGS(
@@ -6818,8 +6833,9 @@ void monitorCommand(client *c) {
         return;
     }
 
-    /* ignore MONITOR if already replica or in monitor mode */
-    if (c->flag.replica) return;
+    /* ignore MONITOR if already replica or in monitor mode, or still catching up from disk: the handoff
+     * would also add it to server.replicas, and freeing it removes it from one of the two lists only */
+    if (c->flag.replica || c->flag.repl_catchup) return;
 
     initClientReplicationData(c);
 

@@ -1178,6 +1178,8 @@ typedef struct ClientFlags {
     uint64_t deny_blocking : 1;            /* Indicate that the client should not be blocked. */
     uint64_t repl_rdbonly : 1;             /* This client is a replica that only wants RDB without replication buffer. */
     uint64_t no_evict : 1;                 /* This client is protected against client memory eviction. */
+    uint64_t repl_catchup : 1;             /* Replica catching up from disk before its handoff: its memory and output
+                                            * buffer limit are a replica's and client eviction skips it. */
     uint64_t allow_oom : 1;                /* Client used by RM_Call is allowed to fully execute scripts even when in OOM */
     uint64_t no_touch : 1;                 /* This client will not touch LFU/LRU stats. */
     uint64_t pushing : 1;                  /* This client is pushing notifications. */
@@ -2153,6 +2155,8 @@ struct valkeyServer {
     int repl_diskless_load;                     /* Replica parse RDB directly from the socket.
                                                  * see REPL_DISKLESS_LOAD_* enum */
     int repl_diskless_sync_delay;               /* Delay to start a diskless repl BGSAVE. */
+    int repl_catchup_max_mib_per_sec;           /* Disk catch-up bandwidth cap in MiB/s, 0 = unlimited. */
+    int repl_catchup_delay_ms;                  /* Wait for more replicas to share one catch-up read. */
     int repl_diskless_sync_max_replicas;        /* Max replicas for diskless repl BGSAVE
                                                  * delay (start sooner if they all connect). */
     int dual_channel_replication;               /* Config used to determine if the replica should
@@ -3255,6 +3259,8 @@ int replicationCountAOFAcksByOffset(long long offset);
 void replicationSendNewlineToPrimary(void);
 long long replicationGetReplicaOffset(void);
 char *replicationGetReplicaName(client *c);
+void replicationCacheReplicaPeerIp(client *c);
+long long addReplyReplicationBacklog(client *c, long long offset);
 long long getPsyncInitialOffset(void);
 int replicationSetupReplicaForFullResync(client *replica, long long offset);
 void changeReplicationId(void);
