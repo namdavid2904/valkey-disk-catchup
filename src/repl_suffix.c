@@ -530,7 +530,9 @@ static int replSuffixRewriteFrom(replSuffixFile *f, long long new_base) {
     if (!replSuffixWriteHeader(&nf)) goto err;
     if (ftruncate(tfd, replSuffixExpectedSize(keep)) != 0) goto err;
 
-    /* Swap onto the live path. */
+    /* Swap onto the live path. rename replaces the directory entry so any BIO
+     * fd opened on the old inode keeps writing an orphan; the live path is the
+     * new file. Caller must have invalidated that replid's in-flight chunks. */
     close(f->fd);
     f->fd = -1;
     if (rename(tmppath, f->path) != 0) goto err;
@@ -717,13 +719,27 @@ static void replSuffixInvalidateInflightForReplid(const char *replid) {
 
 /* Empty the current file and adopt offset as the new base (gap / restart). */
 static int replSuffixEmptyCurrent(replSuffixFile *f, long long offset) {
-    /* Invalidate before truncate so late BIO completions cannot commit or
-     * trip MarkBroken on a deliberate reset. */
+    char replid[CONFIG_RUN_ID_SIZE + 1];
+    char path[PATH_MAX];
+
+    /* Invalidate first so Poll will not commit. Then unlink+recreate so any
+     * BIO that already passed its epoch check and is in pwrite cannot mutate
+     * the live inode Serve will read (stale fd keeps the orphaned inode). */
     replSuffixInvalidateInflightForReplid(f->replid);
     f->payload_len = 0;
     f->pending_len = 0;
-    f->base_offset = offset;
-    if (ftruncate(f->fd, REPL_SUFFIX_HDR_SIZE) != 0 || !replSuffixWriteHeader(f)) {
+    memcpy(replid, f->replid, sizeof(replid));
+    memcpy(path, f->path, sizeof(path));
+
+    if (f->fd >= 0) {
+        close(f->fd);
+        f->fd = -1;
+    }
+    f->open = 0;
+    replSuffixUnlinkPath(path);
+    memcpy(f->replid, replid, sizeof(f->replid));
+    memcpy(f->path, path, sizeof(f->path));
+    if (!replSuffixCreateNew(f, offset)) {
         replSuffixMarkBroken();
         return 0;
     }

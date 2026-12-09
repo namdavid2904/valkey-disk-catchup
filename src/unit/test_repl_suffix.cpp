@@ -158,7 +158,8 @@ TEST_F(ReplSuffixTest, SpillSyncAndQueueBound) {
     EXPECT_EQ(11, replSuffixLength());
 }
 
-/* Feature on: gap while a spill chunk is in flight must not MarkBroken. */
+/* Feature on: gap while a spill chunk is in flight must not MarkBroken.
+ * Empty-current unlinks+recreates so a late BIO pwrite cannot hit the live inode. */
 TEST_F(ReplSuffixTest, GapInvalidatesInflightSpill) {
     server.repl_suffix_max_bytes = 1024;
     replSuffixShutdown();
@@ -170,9 +171,16 @@ TEST_F(ReplSuffixTest, GapInvalidatesInflightSpill) {
     EXPECT_EQ(4u, replSuffixSpillPending());
     EXPECT_EQ(0, replSuffixLength()); /* not committed yet */
 
+    struct stat st_before;
+    ASSERT_EQ(0, stat(pathFor(ID_A).c_str(), &st_before));
+
     /* Gap: empty-current invalidates the pending chunk, then queues new bytes. */
     ASSERT_EQ(C_OK, replSuffixSpill(ID_A, 20, "xxxx", 4));
     EXPECT_EQ(20, replSuffixBaseOffset());
+
+    struct stat st_after;
+    ASSERT_EQ(0, stat(pathFor(ID_A).c_str(), &st_after));
+    EXPECT_TRUE(st_before.st_ino != st_after.st_ino || st_before.st_dev != st_after.st_dev);
 
     replSuffixSpillCompleteDeferredForTest();
     replSuffixSpillPoll();
