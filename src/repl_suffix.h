@@ -30,6 +30,10 @@
 void replSuffixInit(void);
 void replSuffixShutdown(void);
 
+/* After loadDataFromDisk restores replid/replid2: reopen those files, unlink
+ * orphans, and free in-memory slots outside the current history set. */
+void replSuffixAfterLoad(void);
+
 /* Discard all suffix state and on-disk files for the current history. */
 void replSuffixDrop(void);
 

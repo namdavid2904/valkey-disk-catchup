@@ -240,6 +240,42 @@ TEST_F(ReplSuffixTest, IndexEraFileUnlinkedOnOpen) {
     EXPECT_NE(0, access(path.c_str(), F_OK));
 }
 
+TEST_F(ReplSuffixTest, AfterLoadDropsNonCurrent) {
+    ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 0, "aaa", 3));
+    ASSERT_EQ(C_OK, replSuffixAppend(ID_B, 0, "bbb", 3));
+    EXPECT_TRUE(replSuffixContains(ID_A, 0));
+    EXPECT_TRUE(replSuffixContains(ID_B, 0));
+    std::string path_b = pathFor(ID_B);
+
+    /* History now only recognizes ID_A. */
+    memset(server.replid2, '0', CONFIG_RUN_ID_SIZE);
+    server.replid2[CONFIG_RUN_ID_SIZE] = '\0';
+    server.second_replid_offset = -1;
+    replSuffixAfterLoad();
+
+    EXPECT_TRUE(replSuffixContains(ID_A, 0));
+    EXPECT_FALSE(replSuffixContains(ID_B, 0));
+    EXPECT_NE(0, access(path_b.c_str(), F_OK));
+}
+
+TEST_F(ReplSuffixTest, ThirdIdReclaimsNonCurrentSlot) {
+    static const char *ID_C = "cccccccccccccccccccccccccccccccccccccccc";
+
+    ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 0, "aaa", 3));
+    ASSERT_EQ(C_OK, replSuffixAppend(ID_B, 0, "bbb", 3));
+
+    memcpy(server.replid, ID_C, CONFIG_RUN_ID_SIZE + 1);
+    memcpy(server.replid2, ID_A, CONFIG_RUN_ID_SIZE + 1);
+    server.second_replid_offset = 1;
+
+    ASSERT_EQ(C_OK, replSuffixAppend(ID_C, 10, "ccc", 3));
+    EXPECT_EQ(0, replSuffixIsBroken());
+    EXPECT_TRUE(replSuffixContains(ID_C, 10));
+    EXPECT_TRUE(replSuffixContains(ID_A, 0));
+    EXPECT_FALSE(replSuffixContains(ID_B, 0));
+    EXPECT_NE(0, access(pathFor(ID_B).c_str(), F_OK));
+}
+
 TEST_F(ReplSuffixTest, CapEvictOldestPrefix) {
     server.repl_suffix_max_bytes = 100;
     replSuffixShutdown();

@@ -207,7 +207,17 @@ static int replSuffixIsDataFileName(const char *name) {
     return 1;
 }
 
-static void replSuffixUnlinkAllDataFiles(void) {
+static int replSuffixIdIsCurrent(const char *replid) {
+    if (!replid) return 0;
+    if (memcmp(replid, server.replid, CONFIG_RUN_ID_SIZE) == 0) return 1;
+    if (server.second_replid_offset >= 0 &&
+        memcmp(server.replid2, server.replid, CONFIG_RUN_ID_SIZE) != 0 &&
+        memcmp(replid, server.replid2, CONFIG_RUN_ID_SIZE) == 0)
+        return 1;
+    return 0;
+}
+
+static void replSuffixUnlinkDataFiles(int only_orphans) {
     DIR *d;
     struct dirent *de;
     char path[PATH_MAX];
@@ -218,7 +228,13 @@ static void replSuffixUnlinkAllDataFiles(void) {
     if (!d) return;
     dirlen = strlen(suffix.dir);
     while ((de = readdir(d)) != NULL) {
+        char replid[CONFIG_RUN_ID_SIZE + 1];
         if (!replSuffixIsDataFileName(de->d_name)) continue;
+        if (only_orphans) {
+            memcpy(replid, de->d_name + 7, CONFIG_RUN_ID_SIZE);
+            replid[CONFIG_RUN_ID_SIZE] = '\0';
+            if (replSuffixIdIsCurrent(replid)) continue;
+        }
         if (dirlen + 1 + strlen(de->d_name) + 1 > sizeof(path)) continue;
         memcpy(path, suffix.dir, dirlen);
         path[dirlen] = '/';
@@ -226,6 +242,14 @@ static void replSuffixUnlinkAllDataFiles(void) {
         unlink(path);
     }
     closedir(d);
+}
+
+static void replSuffixUnlinkAllDataFiles(void) {
+    replSuffixUnlinkDataFiles(0);
+}
+
+static void replSuffixUnlinkOrphanDataFiles(void) {
+    replSuffixUnlinkDataFiles(1);
 }
 
 static void replSuffixFileReset(replSuffixFile *f) {
@@ -321,6 +345,18 @@ static replSuffixFile *replSuffixSlot(void) {
     return NULL;
 }
 
+/* Free a slot whose replid is outside {replid, replid2}. Max two files. */
+static replSuffixFile *replSuffixReclaimSlot(void) {
+    for (int i = 0; i < REPL_SUFFIX_MAX_FILES; i++) {
+        if (!suffix.files[i].open) continue;
+        if (replSuffixIdIsCurrent(suffix.files[i].replid)) continue;
+        replSuffixUnlinkPath(suffix.files[i].path);
+        replSuffixFileReset(&suffix.files[i]);
+        return &suffix.files[i];
+    }
+    return NULL;
+}
+
 static replSuffixFile *replSuffixPrimary(void) {
     return replSuffixFind(server.replid);
 }
@@ -333,6 +369,32 @@ static int replSuffixEnsureDir(void) {
     return 1;
 }
 
+static void replSuffixTryOpenId(replSuffixFile *f, const char *replid) {
+    memset(f, 0, sizeof(*f));
+    f->fd = -1;
+    f->base_offset = -1;
+    memcpy(f->replid, replid, CONFIG_RUN_ID_SIZE);
+    f->replid[CONFIG_RUN_ID_SIZE] = '\0';
+    if (!replSuffixPathFor(suffix.dir, replid, f->path, sizeof(f->path))) return;
+    if (access(f->path, F_OK) != 0) return;
+    (void)replSuffixOpenExisting(f);
+}
+
+static void replSuffixOpenCurrentHistory(void) {
+    int slot = 0;
+
+    if (!suffix.dir[0]) return;
+
+    if (server.replid[0]) {
+        replSuffixTryOpenId(&suffix.files[slot], server.replid);
+        if (suffix.files[slot].open) slot++;
+    }
+    if (slot < REPL_SUFFIX_MAX_FILES && server.replid2[0] && server.second_replid_offset >= 0 &&
+        memcmp(server.replid2, server.replid, CONFIG_RUN_ID_SIZE) != 0) {
+        replSuffixTryOpenId(&suffix.files[slot], server.replid2);
+    }
+}
+
 static replSuffixFile *replSuffixGetOrCreate(const char *replid, long long base_offset, int create) {
     replSuffixFile *f = replSuffixFind(replid);
     if (f) return f;
@@ -340,6 +402,7 @@ static replSuffixFile *replSuffixGetOrCreate(const char *replid, long long base_
     if (!replSuffixEnsureDir()) return NULL;
 
     f = replSuffixSlot();
+    if (!f) f = replSuffixReclaimSlot();
     if (!f) return NULL;
 
     memset(f, 0, sizeof(*f));
@@ -461,24 +524,20 @@ void replSuffixInit(void) {
         replSuffixUnlinkAllDataFiles();
     }
 
-    /* Open existing files for current history if present; torn → unlink. */
-    if (server.replid[0]) {
-        replSuffixFile *f = &suffix.files[0];
-        memcpy(f->replid, server.replid, CONFIG_RUN_ID_SIZE + 1);
-        if (replSuffixPathFor(suffix.dir, f->replid, f->path, sizeof(f->path)) &&
-            access(f->path, F_OK) == 0) {
-            (void)replSuffixOpenExisting(f);
-        }
-    }
-    if (server.replid2[0] && server.second_replid_offset >= 0 &&
-        memcmp(server.replid2, server.replid, CONFIG_RUN_ID_SIZE) != 0) {
-        replSuffixFile *f = &suffix.files[1];
-        memcpy(f->replid, server.replid2, CONFIG_RUN_ID_SIZE + 1);
-        if (replSuffixPathFor(suffix.dir, f->replid, f->path, sizeof(f->path)) &&
-            access(f->path, F_OK) == 0) {
-            (void)replSuffixOpenExisting(f);
-        }
-    }
+    /* Open existing files for current history if present; torn → unlink.
+     * loadDataFromDisk may still change replid2; replSuffixAfterLoad refreshes. */
+    replSuffixOpenCurrentHistory();
+}
+
+void replSuffixAfterLoad(void) {
+    int i;
+
+    if (!suffix.ready || server.repl_suffix_max_bytes == 0) return;
+    if (!suffix.dir[0] && !replSuffixResolveDir(suffix.dir, sizeof(suffix.dir))) return;
+
+    for (i = 0; i < REPL_SUFFIX_MAX_FILES; i++) replSuffixFileReset(&suffix.files[i]);
+    replSuffixUnlinkOrphanDataFiles();
+    replSuffixOpenCurrentHistory();
 }
 
 void replSuffixShutdown(void) {

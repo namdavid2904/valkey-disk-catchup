@@ -7309,6 +7309,9 @@ void loadDataFromDisk(void) {
          * of replication backlog, we drop it. */
         if (!rsi_is_valid && server.repl_backlog) freeReplicationBacklog();
     }
+
+    /* replSuffixInit ran before RDB/AOF restored replid2; reopen/GC now. */
+    replSuffixAfterLoad();
 }
 
 void serverOutOfMemoryHandler(size_t allocation_size) {
