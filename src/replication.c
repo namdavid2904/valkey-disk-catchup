@@ -1211,7 +1211,7 @@ int primaryTryPartialResynchronization(client *c, long long psync_offset) {
          * trimmed under the reader. A redirected replica sends PSYNC to us again
          * for the rest of the stream. */
         if (decision == CATCHUP_DISK && replSuffixServe(c, psync_offset) == C_OK) return C_OK;
-        if (decision == CATCHUP_REDIRECT &&
+        if ((decision == CATCHUP_REDIRECT || (decision == CATCHUP_DISK && redirect_available)) &&
             catchupRedirectServe(c, primary_replid, psync_offset, redirect_peer, redirect_end) == C_OK)
             return C_OK;
         goto need_full_resync;
