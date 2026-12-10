@@ -543,10 +543,12 @@ int replSuffixServeStep(void) {
             continue;
         }
         if (got == 0) {
-            /* Suffix EOF only. Wait if BIO still has bytes at this cursor. */
+            /* Suffix EOF only. Wait if BIO still has bytes at this cursor.
+             * Do not set want_awake: SpillPoll already runs every beforeSleep,
+             * and aeWait wakes at hz — busy-spinning here would pin the main
+             * thread for the whole live-write catch-up window (Valkey latency). */
             if ((!server.repl_backlog || w->cursor < server.repl_backlog->offset) &&
                 replSuffixAwaitingSpill(w->replid, w->cursor)) {
-                want_awake = 1; /* SpillPoll + next step soon */
                 continue;
             }
             /* Attach when continuous with the in-memory backlog. */
