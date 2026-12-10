@@ -304,6 +304,11 @@ static void redirectFallbackOrRetry(void) {
         primary->qb_pos = 0;
         primary->repl_data->repl_applied = 0;
         primary->repl_data->read_reploff = primary->repl_data->reploff;
+        if (primary->flag.multi) discardTransaction(primary);
+        resetClient(primary);
+        primary->reqtype = 0;
+        primary->multibulklen = 0;
+        primary->bulklen = -1;
         discardCommandQueue(primary);
     }
     redirectClosePeer();
