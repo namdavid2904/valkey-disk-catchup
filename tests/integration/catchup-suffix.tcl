@@ -40,6 +40,47 @@ proc write_past_backlog {primary} {
     for {set i 0} {$i < 3000} {incr i} { $primary set gap$i $val }
 }
 
+# After a failed mid-flight test the real replica may still be paused and a
+# deferred client may still sit in the replica list — reset before the next case.
+proc recover_replica {primary replica replica_pid primary_host primary_port} {
+    catch {resume_process $replica_pid}
+    catch {$primary client kill type replica}
+    catch {$replica replicaof no one}
+    $replica replicaof $primary_host $primary_port
+    wait_replica_online $primary
+    wait_replica_acked $primary
+}
+
+# Pause the online replica, spill past the held offset, then PSYNC from a
+# deferred client that does not read. Must wait for the in-memory backlog to
+# drop the ack (not just leftover suffix files) or CONTINUE is MEMORY and
+# repl_suffix_serve stays 0. Unread output keeps Serve enrolled until close.
+proc start_deferred_disk_serve {primary replica_pid replica_port primary_dir} {
+    set ack [replica_ack_offset $primary]
+    disconnect_paused_replica $primary $replica_pid
+    write_past_backlog $primary
+    wait_for_condition 100 100 {
+        [status $primary repl_backlog_first_byte_offset] > [expr {$ack + 1}] &&
+        [llength [suffix_dat_files $primary_dir]] >= 1 &&
+        [status $primary repl_suffix_length] > 0
+    } else {
+        fail "Backlog did not trim past held offset before deferred DISK Serve"
+    }
+
+    set rd [valkey_deferring_client -1]
+    $rd replconf listening-port $replica_port
+    assert_equal OK [$rd read]
+    $rd psync [status $primary master_replid] [expr {$ack + 1}]
+    assert_match {CONTINUE*} [$rd read]
+    wait_for_condition 100 100 {
+        [status $primary repl_suffix_serve] >= 1
+    } else {
+        catch {$rd close}
+        fail "DISK Serve did not start"
+    }
+    return $rd
+}
+
 # --- Feature off (stock): no spill, trimmed reconnect is FULL ---------------
 
 start_server {tags {"repl"} overrides {save {}}} {
@@ -251,31 +292,12 @@ start_server {tags {"repl"} overrides {save {} repl-suffix-max-bytes 1048576 rep
         }
 
         test {Mid-Serve disconnect keeps hold for a later DISK retry} {
-            wait_replica_acked $primary
+            recover_replica $primary $replica $replica_pid $primary_host $primary_port
             set partial_before [status $primary sync_partial_ok]
             set full_before [status $primary sync_full]
-            set ack [replica_ack_offset $primary]
-            set rport $replica_port
 
-            disconnect_paused_replica $primary $replica_pid
-            write_past_backlog $primary
-            wait_for_condition 50 100 {
-                [llength [suffix_dat_files $primary_dir]] >= 1
-            } else {
-                fail "Suffix did not spill before mid-Serve disconnect"
-            }
-
-            set rd [valkey_deferring_client -1]
-            $rd replconf listening-port $rport
-            assert_equal OK [$rd read]
-            $rd psync [status $primary master_replid] [expr {$ack + 1}]
-            assert_match {CONTINUE*} [$rd read]
-            wait_for_condition 50 100 {
-                [status $primary repl_suffix_serve] >= 1
-            } else {
-                fail "DISK Serve did not start"
-            }
-            $rd close
+            set rd [start_deferred_disk_serve $primary $replica_pid $replica_port $primary_dir]
+            catch {$rd close}
             wait_for_condition 50 100 {
                 [status $primary repl_suffix_serve] == 0
             } else {
@@ -295,37 +317,16 @@ start_server {tags {"repl"} overrides {save {} repl-suffix-max-bytes 1048576 rep
         }
 
         test {Shrink max-bytes during Serve respects pin} {
-            wait_replica_acked $primary
-            set ack [replica_ack_offset $primary]
-            set rport $replica_port
-
-            disconnect_paused_replica $primary $replica_pid
-            write_past_backlog $primary
-            wait_for_condition 50 100 {
-                [status $primary repl_suffix_length] > 0
-            } else {
-                fail "Suffix empty before cap+pin test"
-            }
+            recover_replica $primary $replica $replica_pid $primary_host $primary_port
+            set rd [start_deferred_disk_serve $primary $replica_pid $replica_port $primary_dir]
             set len_before [status $primary repl_suffix_length]
             set base_before [status $primary repl_suffix_base_offset]
-
-            set rd [valkey_deferring_client -1]
-            $rd replconf listening-port $rport
-            assert_equal OK [$rd read]
-            $rd psync [status $primary master_replid] [expr {$ack + 1}]
-            assert_match {CONTINUE*} [$rd read]
-            wait_for_condition 50 100 {
-                [status $primary repl_suffix_serve] >= 1
-            } else {
-                fail "DISK Serve did not start for cap+pin"
-            }
 
             $primary config set repl-suffix-max-bytes 1024
             # Pin must keep some payload readable for the active Serve cursor.
             assert {[status $primary repl_suffix_serve] >= 1}
             assert {[status $primary repl_suffix_base_offset] >= $base_before}
             assert {[status $primary repl_suffix_length] > 0}
-            # Cannot wipe everything while pinned at the reader.
             assert {[status $primary repl_suffix_length] <= $len_before}
 
             catch {$rd close}
@@ -335,28 +336,8 @@ start_server {tags {"repl"} overrides {save {} repl-suffix-max-bytes 1048576 rep
         }
 
         test {Replication ID change aborts in-flight Serve} {
-            wait_replica_acked $primary
-            set ack [replica_ack_offset $primary]
-            set rport $replica_port
-
-            disconnect_paused_replica $primary $replica_pid
-            write_past_backlog $primary
-            wait_for_condition 50 100 {
-                [llength [suffix_dat_files $primary_dir]] >= 1
-            } else {
-                fail "Suffix did not spill before ID change"
-            }
-
-            set rd [valkey_deferring_client -1]
-            $rd replconf listening-port $rport
-            assert_equal OK [$rd read]
-            $rd psync [status $primary master_replid] [expr {$ack + 1}]
-            assert_match {CONTINUE*} [$rd read]
-            wait_for_condition 50 100 {
-                [status $primary repl_suffix_serve] >= 1
-            } else {
-                fail "DISK Serve did not start before ID change"
-            }
+            recover_replica $primary $replica $replica_pid $primary_host $primary_port
+            set rd [start_deferred_disk_serve $primary $replica_pid $replica_port $primary_dir]
 
             $primary debug change-repl-id
             wait_for_condition 50 100 {
@@ -377,7 +358,7 @@ start_server {tags {"repl"} overrides {save {} repl-suffix-max-bytes 1048576 rep
         }
 
         test {CONFIG SET max-bytes 0 drops suffix; later reconnect is FULL} {
-            wait_replica_acked $primary
+            recover_replica $primary $replica $replica_pid $primary_host $primary_port
             set full_before [status $primary sync_full]
 
             disconnect_paused_replica $primary $replica_pid
@@ -406,30 +387,9 @@ start_server {tags {"repl"} overrides {save {} repl-suffix-max-bytes 1048576 rep
         }
 
         test {CONFIG SET max-bytes 0 aborts in-flight DISK Serve} {
-            wait_replica_acked $primary
+            recover_replica $primary $replica $replica_pid $primary_host $primary_port
             set full_before [status $primary sync_full]
-            set ack [replica_ack_offset $primary]
-            set rport $replica_port
-
-            disconnect_paused_replica $primary $replica_pid
-            write_past_backlog $primary
-            wait_for_condition 50 100 {
-                [status $primary repl_backlog_first_byte_offset] > [expr {$ack + 1}] &&
-                [llength [suffix_dat_files $primary_dir]] >= 1
-            } else {
-                fail "Suffix did not spill before in-flight disable"
-            }
-
-            set rd [valkey_deferring_client -1]
-            $rd replconf listening-port $rport
-            assert_equal OK [$rd read]
-            $rd psync [status $primary master_replid] [expr {$ack + 1}]
-            assert_match {CONTINUE*} [$rd read]
-            wait_for_condition 50 100 {
-                [status $primary repl_suffix_serve] >= 1
-            } else {
-                fail "DISK Serve did not start for deferred client"
-            }
+            set rd [start_deferred_disk_serve $primary $replica_pid $replica_port $primary_dir]
 
             $primary config set repl-suffix-max-bytes 0
             wait_for_condition 50 100 {
@@ -451,11 +411,10 @@ start_server {tags {"repl"} overrides {save {} repl-suffix-max-bytes 1048576 rep
         }
 
         test {Dual-channel capa still allows DISK when not RDB-associated} {
-            wait_replica_acked $primary
+            recover_replica $primary $replica $replica_pid $primary_host $primary_port
             $primary config set dual-channel-replication-enabled yes
             $replica config set dual-channel-replication-enabled yes
             set full_before [status $primary sync_full]
-            set ack [replica_ack_offset $primary]
 
             disconnect_paused_replica $primary $replica_pid
             write_past_backlog $primary
