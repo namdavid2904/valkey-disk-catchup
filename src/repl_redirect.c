@@ -370,18 +370,7 @@ static void redirectPeerEvent(connection *conn) {
         }
         redirect_state.connection_started = 1;
         if (server.primary_auth) {
-            char *argv[3] = {"AUTH", NULL, NULL};
-            size_t lens[3] = {4, 0, sdslen(server.primary_auth)};
-            int argc = 2;
-            if (server.primary_user) {
-                argv[1] = server.primary_user;
-                lens[1] = strlen(server.primary_user);
-                argv[2] = server.primary_auth;
-                argc = 3;
-            } else {
-                argv[1] = server.primary_auth;
-            }
-            sds err = sendCommandArgv(conn, argc, argv, lens);
+            sds err = replicationSendAuth(conn);
             if (err) {
                 sdsfree(err);
                 redirectFallbackOrRetry();
