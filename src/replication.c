@@ -1199,9 +1199,9 @@ int primaryTryPartialResynchronization(client *c, long long psync_offset) {
         char redirect_peer[NET_HOST_PORT_STR_LEN] = {0};
         long long redirect_end = 0;
         int redirect_available = too_old && !server.cluster_enabled &&
-                                  (c->repl_data->replica_capa & REPLICA_CAPA_CATCHUP_REDIRECT) &&
-                                  catchupSiblingHasRange(primary_replid, psync_offset, redirect_peer,
-                                                         sizeof(redirect_peer), &redirect_end);
+                                 (c->repl_data->replica_capa & REPLICA_CAPA_CATCHUP_REDIRECT) &&
+                                 catchupSiblingHasRange(primary_replid, psync_offset, redirect_peer,
+                                                        sizeof(redirect_peer), &redirect_end);
         catchupDecision decision = catchupDecide(1, 0, too_old, in_suffix, redirect_available);
         if (decision != CATCHUP_FULL) {
             serverLog(LL_NOTICE, "Catch-up decision for replica %s: %s", replicationGetReplicaName(c),
