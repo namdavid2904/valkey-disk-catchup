@@ -115,7 +115,8 @@ Cases where disk catch-up should not help, and should then behave like stock:
 | gap past the disk cap | `gap` larger than the suffix cap | FULL: same bytes and time as stock |
 | one replica, no others to share with | `gap 50 1` | one group, `catchup_waiters_coalesced` 0, no gain from sharing |
 
-Stock results on one laptop are in `results-stock.md`.
+Stock results on one laptop are in `results-stock.md`, and the same rows with disk catch-up on are in
+`results-disk.md`.
 
 `test-bench.sh` checks the script itself: that every file this README names
 exists, that every column of the `gap` row is described above, that
