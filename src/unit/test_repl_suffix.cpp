@@ -674,6 +674,24 @@ TEST_F(ReplSuffixTest, PinBlocksEvictionPastFloor) {
     EXPECT_LE(replSuffixLength(), 5);
 }
 
+/* Serve advances the pin with the cursor so Cap can reclaim streamed prefix. */
+TEST_F(ReplSuffixTest, AdvancingPinAllowsFurtherEviction) {
+    server.repl_suffix_max_bytes = 20;
+    replSuffixShutdown();
+    replSuffixInit();
+
+    ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 0, "0123456789abcdefghij", 20));
+    replSuffixPinMin(0);
+    server.repl_suffix_max_bytes = 5;
+    EXPECT_EQ(-1, replSuffixEvictOldest(0)); /* pinned at 0 */
+
+    replSuffixUnpin(0);
+    replSuffixPinMin(10);
+    long long new_base = replSuffixEvictOldest(0);
+    EXPECT_EQ(10, new_base);
+    EXPECT_EQ(10, replSuffixLength());
+}
+
 TEST_F(ReplSuffixTest, DropClearsFiles) {
     ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 7, "data", 4));
     std::string path = pathFor(ID_A);

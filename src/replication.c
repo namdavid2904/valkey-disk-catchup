@@ -254,6 +254,18 @@ void replHoldTouch(const char *name) {
     if (ln) ((replHold *)listNodeValue(ln))->created = server.unixtime;
 }
 
+/* Raise the hold's ack floor as Serve advances so Cap eviction can reclaim
+ * prefix bytes the reader no longer needs (pairs with pin advance). */
+void replHoldAdvanceAck(const char *name, long long ack_off) {
+    listNode *ln;
+    replHold *h;
+    if (!server.catchup_holds || !name) return;
+    ln = replHoldFind(name);
+    if (!ln) return;
+    h = listNodeValue(ln);
+    if (ack_off > h->ack_off) h->ack_off = ack_off;
+}
+
 /* A hold is only useful if a PSYNC from that replica could still pass the
  * history check in primaryTryPartialResynchronization(): same rule, using the
  * first offset the replica will ask for (ack_off + 1). */
@@ -567,6 +579,14 @@ int replSuffixServeStep(void) {
 
         addReplyProto(c, buf, (size_t)got);
         w->cursor += got;
+        /* Advance pin + hold floor so Cap can reclaim bytes already streamed. */
+        if (w->cursor > w->pin_off) {
+            replSuffixUnpin(w->pin_off);
+            w->pin_off = w->cursor;
+            replSuffixPinMin(w->pin_off);
+            if (w->cursor > 0) replHoldAdvanceAck(w->name, w->cursor - 1);
+        }
+        replHoldTouch(w->name);
         w->last_progress_us = now_us;
         want_awake = 1;
     }

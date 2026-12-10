@@ -3283,7 +3283,8 @@ void replSuffixServeAbortAll(void);      /* Drop/backlog free: close + remove ho
 void replSuffixServeDisconnectAll(void); /* promote/ID change: close, keep holds */
 void replSuffixServeOnClientFree(client *c);
 unsigned long replSuffixServeCount(void);
-void replHoldTouch(const char *name); /* refresh catchup-hold-ttl clock */
+void replHoldTouch(const char *name);                         /* refresh catchup-hold-ttl clock */
+void replHoldAdvanceAck(const char *name, long long ack_off); /* raise hold floor as Serve advances */
 int catchupSiblingHasRange(long long offset);
 int catchupRedirectServe(client *c, long long offset);
 void createReplicationBacklog(void);
