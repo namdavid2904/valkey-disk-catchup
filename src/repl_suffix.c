@@ -87,6 +87,7 @@ static struct {
 static void replSuffixSpillCancelAll(void);
 static void replSuffixSpillChunkFree(replSuffixSpillChunk *chunk);
 static void replSuffixEnforceCap(void);
+static void replSuffixEnforceCapBatched(void);
 
 /* -------------------- helpers -------------------- */
 
@@ -190,10 +191,10 @@ static int replSuffixResolveDir(char *buf, size_t buflen) {
         memcpy(buf, server.repl_suffix_dir, n + 1);
         return 1;
     }
+    /* Default: <cwd>/repl-suffix. CONFIG dir chdirs here before Init. */
     char cwd[PATH_MAX];
     if (getcwd(cwd, sizeof(cwd)) == NULL) return 0;
     size_t cwdlen = strlen(cwd);
-    /* cwd + "/repl-suffix" */
     if (cwdlen + 12 >= lim) return 0;
     memcpy(buf, cwd, cwdlen);
     memcpy(buf + cwdlen, "/repl-suffix", 13);
@@ -618,6 +619,8 @@ void replSuffixDrop(void) {
     int had_files = 0;
 
     if (!suffix.ready) return;
+    /* Abort in-flight Serve before wiping pins / files. */
+    replSuffixServeAbortAll();
     replSuffixSpillCancelAll();
     for (int i = 0; i < REPL_SUFFIX_MAX_FILES; i++) {
         if (suffix.files[i].path[0]) {
@@ -700,6 +703,36 @@ long long replSuffixRead(const char *replid, long long offset, char *buf, long l
     /* Claimed file may exist but not cover offset: preserve EOF vs missing. */
     n = replSuffixReadFile(replSuffixFind(replid), offset, buf, len);
     return n;
+}
+
+static int replSuffixFileEndsAt(replSuffixFile *f, long long offset) {
+    return f && f->open && offset == f->base_offset + f->payload_len;
+}
+
+/* True when any history-eligible file ends at offset with BIO still pending.
+ * Do not stop at the first EOF match: after failover the claimed id's file may
+ * end here with pending_len 0 while server.replid still has an in-flight write. */
+int replSuffixAwaitingSpill(const char *replid, long long offset) {
+    replSuffixFile *f;
+
+    if (!suffix.ready || replSuffixDisabled() || !replid) return 0;
+    if (!replSuffixIdIsCurrent(replid)) return 0;
+
+    f = replSuffixFind(replid);
+    if (replSuffixFileEndsAt(f, offset) &&
+        !(replSuffixIsReplid2(replid) && !replSuffixReplid2OffsetAllowed(offset)) && f->pending_len > 0)
+        return 1;
+
+    if (memcmp(replid, server.replid, CONFIG_RUN_ID_SIZE) != 0) {
+        f = replSuffixFind(server.replid);
+        if (replSuffixFileEndsAt(f, offset) && f->pending_len > 0) return 1;
+    }
+    if (replSuffixIsReplid2(server.replid2) && memcmp(replid, server.replid2, CONFIG_RUN_ID_SIZE) != 0 &&
+        replSuffixReplid2OffsetAllowed(offset)) {
+        f = replSuffixFind(server.replid2);
+        if (replSuffixFileEndsAt(f, offset) && f->pending_len > 0) return 1;
+    }
+    return 0;
 }
 
 /* Drop reservations for in-flight BIO chunks of one replid. Gap / empty-current
@@ -805,7 +838,7 @@ int replSuffixAppend(const char *replid, long long offset, const char *data, siz
     }
 
     if (!replSuffixCommitLength(f, len)) return C_ERR;
-    replSuffixEnforceCap();
+    replSuffixEnforceCapBatched();
     return C_OK;
 }
 
@@ -968,7 +1001,7 @@ void replSuffixSpillPoll(void) {
             replSuffixFile *f = replSuffixFind(chunk->replid);
             if (f && f->open && chunk->offset == f->base_offset + f->payload_len) {
                 if (replSuffixCommitLength(f, chunk->len)) {
-                    replSuffixEnforceCap();
+                    replSuffixEnforceCapBatched();
                 }
             } else {
                 /* Still-valid epoch but cannot commit: real desync, not a gap reset. */
@@ -1005,6 +1038,17 @@ static replSuffixFile *replSuffixOldestFile(void) {
     return oldest;
 }
 
+/* Same step sizing EvictOldest uses so Cap batches match rewrite cost. */
+static long long replSuffixCapStep(long long maxb, long long over) {
+    long long step = maxb / 16;
+    if (maxb >= (long long)(16 * 1024 * 1024)) {
+        if (step < (long long)(1024 * 1024)) step = (long long)(1024 * 1024);
+    } else if (step < 1) {
+        step = over > 0 ? over : 1;
+    }
+    return step;
+}
+
 long long replSuffixEvictOldest(long long need_bytes) {
     if (!suffix.ready || replSuffixDisabled()) return -1;
     replSuffixFile *f = replSuffixOldestFile();
@@ -1024,17 +1068,18 @@ long long replSuffixEvictOldest(long long need_bytes) {
 
     /* Evict in large steps so at-cap spill does not rewrite the whole file on
      * the main thread once per tiny chunk (would stall SET). */
-    step = maxb / 16;
-    if (maxb >= (long long)(16 * 1024 * 1024)) {
-        if (step < (long long)(1024 * 1024)) step = (long long)(1024 * 1024);
-    } else if (step < 1) {
-        step = over > 0 ? over : 1;
-    }
+    step = replSuffixCapStep(maxb, over);
     if (drop < step) drop = step;
     if (drop > f->payload_len) drop = f->payload_len;
 
     long long new_base = f->base_offset + drop;
+    /* Cap floor is Serve pins only. Soft hold retention yields to max-bytes:
+     * reclaim past a hold may delete it (SuffixBaseMoved) and a mid-Serve
+     * reconnect under Cap pressure may FULL. Pins keep the active reader. */
     long long floor = replSuffixPinFloor();
+    /* Rewrite invalidates the whole file's pending tail. While a Serve pin
+     * is active that pending can still be the reader's continuation — defer. */
+    if (suffix.pin_count != 0 && f->pending_len > 0) return -1;
     if (new_base > floor) new_base = floor;
     if (new_base <= f->base_offset) return -1;
     if (new_base > f->base_offset + f->payload_len) new_base = f->base_offset + f->payload_len;
@@ -1057,6 +1102,30 @@ static void replSuffixEnforceCap(void) {
         if (new_base < 0) break;
         replHoldsSuffixBaseMoved(new_base);
     }
+}
+
+/* Append / SpillPoll: while pinned, Cap only when a full eviction step of
+ * prefix is reclaimable (avoids rewrite amp on every small commit). Unpin and
+ * ApplyMaxBytes still call EnforceCap directly for a hard meet. */
+static void replSuffixEnforceCapBatched(void) {
+    long long maxb, total, over, reclaimable;
+    replSuffixFile *f;
+
+    if (suffix.pin_count == 0) {
+        replSuffixEnforceCap();
+        return;
+    }
+    maxb = server.repl_suffix_max_bytes;
+    if (maxb <= 0 || suffix.broken) return;
+    total = replSuffixTotalLength();
+    if (total <= maxb) return;
+    f = replSuffixOldestFile();
+    if (!f) return;
+    if (f->pending_len > 0) return; /* EvictOldest would defer anyway */
+    reclaimable = replSuffixPinFloor() - f->base_offset;
+    over = total - maxb;
+    if (reclaimable < replSuffixCapStep(maxb, over)) return;
+    replSuffixEnforceCap();
 }
 
 /* Apply a CONFIG change to repl-suffix-max-bytes: enable/disable/shrink. */
@@ -1098,9 +1167,33 @@ void replSuffixUnpin(long long offset) {
         if (suffix.pins[i] == offset) {
             suffix.pins[i] = suffix.pins[suffix.pin_count - 1];
             suffix.pin_count--;
+            /* A shrink may have been blocked by this pin; reclaim now. */
+            replSuffixEnforceCap();
             return;
         }
     }
+}
+
+/* Serve moves its read cursor forward: update the pin in place so Cap never
+ * sees a moment with no floor for this reader (Unpin+PinMin would Cap between
+ * and could reclaim past the still-needed cursor under max-bytes pressure).
+ * Do not EnforceCap here: per-chunk rewrite under over-Cap is main-thread amp;
+ * Cap runs on Append / ApplyMaxBytes / Unpin once the floor has moved. */
+void replSuffixPinAdvance(long long old_off, long long new_off) {
+    if (!suffix.ready || new_off <= old_off) return;
+    for (size_t i = 0; i < suffix.pin_count; i++) {
+        if (suffix.pins[i] == old_off) {
+            suffix.pins[i] = new_off;
+            return;
+        }
+    }
+    /* Old pin missing (should not happen on the Serve path): keep a floor. */
+    replSuffixPinMin(new_off);
+}
+
+long long replSuffixPinMinOffset(void) {
+    if (!suffix.ready || suffix.pin_count == 0) return -1;
+    return replSuffixPinFloor();
 }
 
 long long replSuffixBaseOffset(void) {

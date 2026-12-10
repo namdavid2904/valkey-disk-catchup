@@ -61,6 +61,11 @@ int replSuffixContains(const char *replid, long long offset);
  * server.replid only — avoids double-counting the cap). */
 long long replSuffixRead(const char *replid, long long offset, char *buf, long long len);
 
+/* True when Read would return 0 at offset only because BIO spill has not
+ * committed yet (committed end == offset and pending_len > 0). Same history
+ * fallback as Read. Serve must wait instead of treating this as a gap. */
+int replSuffixAwaitingSpill(const char *replid, long long offset);
+
 /* Append contiguous stream bytes that begin at offset. C_OK / C_ERR. */
 int replSuffixAppend(const char *replid, long long offset, const char *data, size_t len);
 
@@ -70,9 +75,14 @@ int replSuffixAppend(const char *replid, long long offset, const char *data, siz
 long long replSuffixEvictOldest(long long need_bytes);
 
 /* Pin the lowest offset an in-flight reader still needs; unpin when done.
- * Cap eviction must not move the base past any active pin. */
+ * Cap eviction must not move the base past any active pin. Advance moves an
+ * existing pin forward without a Cap window where the floor is briefly gone;
+ * Cap itself runs on Append / ApplyMaxBytes / Unpin — not on every advance. */
 void replSuffixPinMin(long long offset);
 void replSuffixUnpin(long long offset);
+void replSuffixPinAdvance(long long old_off, long long new_off);
+/* Lowest active Serve pin, or -1 if none. Spill uses this with hold mins. */
+long long replSuffixPinMinOffset(void);
 
 long long replSuffixBaseOffset(void); /* -1 if none */
 long long replSuffixLength(void);     /* payload bytes; 0 if none */

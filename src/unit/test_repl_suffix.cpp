@@ -309,6 +309,62 @@ TEST_F(ReplSuffixTest, BioWriteFailureMarksBroken) {
     EXPECT_EQ(0u, replSuffixSpillPending());
 }
 
+/* Serve must wait at committed EOF while BIO pending — not treat as a gap. */
+TEST_F(ReplSuffixTest, AwaitingSpillAtCommittedEnd) {
+    server.repl_suffix_max_bytes = 1024;
+    replSuffixShutdown();
+    replSuffixInit();
+    replSuffixSpillSetSyncForTest(0);
+    replSuffixSpillSetDeferBioForTest(1);
+
+    ASSERT_EQ(C_OK, replSuffixSpill(ID_A, 100, "abcd", 4));
+    EXPECT_EQ(4u, replSuffixSpillPending());
+    EXPECT_FALSE(replSuffixContains(ID_A, 100)); /* not committed yet */
+    /* No committed end yet (empty/new file with pending only): await at 100. */
+    EXPECT_EQ(1, replSuffixAwaitingSpill(ID_A, 100));
+
+    replSuffixSpillCompleteDeferredForTest();
+    replSuffixSpillPoll();
+    EXPECT_TRUE(replSuffixContains(ID_A, 100));
+    EXPECT_EQ(0, replSuffixAwaitingSpill(ID_A, 100));
+    EXPECT_EQ(0, replSuffixAwaitingSpill(ID_A, 104)); /* true EOF, no pending */
+
+    /* Second chunk deferred while first is committed: await at new end. */
+    replSuffixSpillSetDeferBioForTest(1);
+    ASSERT_EQ(C_OK, replSuffixSpill(ID_A, 104, "efgh", 4));
+    EXPECT_EQ(1, replSuffixAwaitingSpill(ID_A, 104));
+    EXPECT_EQ(0, replSuffixAwaitingSpill(ID_A, 100)); /* already committed */
+    replSuffixSpillCompleteDeferredForTest();
+    replSuffixSpillPoll();
+    EXPECT_EQ(0, replSuffixAwaitingSpill(ID_A, 104));
+}
+
+/* Claimed id may end at the cursor with no pending while the other history
+ * file still has an in-flight write there — must not miss that await. */
+TEST_F(ReplSuffixTest, AwaitingSpillChecksBothHistoryFiles) {
+    memcpy(server.replid, ID_B, CONFIG_RUN_ID_SIZE + 1);
+    memcpy(server.replid2, ID_A, CONFIG_RUN_ID_SIZE + 1);
+    server.second_replid_offset = 500;
+    server.repl_suffix_max_bytes = 1024;
+    replSuffixShutdown();
+    replSuffixInit();
+    replSuffixSpillSetSyncForTest(1);
+
+    /* ID_A (replid2) committed through 104; no pending on that file. */
+    ASSERT_EQ(C_OK, replSuffixSpill(ID_A, 100, "abcd", 4));
+    EXPECT_TRUE(replSuffixContains(ID_A, 100));
+
+    /* Pending spill under primary id (ID_B) at the same cursor. */
+    replSuffixSpillSetSyncForTest(0);
+    replSuffixSpillSetDeferBioForTest(1);
+    ASSERT_EQ(C_OK, replSuffixSpill(ID_B, 104, "efgh", 4));
+    EXPECT_EQ(1, replSuffixAwaitingSpill(ID_A, 104));
+
+    replSuffixSpillCompleteDeferredForTest();
+    replSuffixSpillPoll();
+    EXPECT_EQ(0, replSuffixAwaitingSpill(ID_A, 104));
+}
+
 /* Drop while chunks are deferred: pending cleared, no broken on late complete. */
 TEST_F(ReplSuffixTest, DropInvalidatesDeferredSpill) {
     server.repl_suffix_max_bytes = 1024;
@@ -637,11 +693,129 @@ TEST_F(ReplSuffixTest, PinBlocksEvictionPastFloor) {
     EXPECT_EQ(5, replSuffixBaseOffset());
     EXPECT_EQ(15, replSuffixLength());
 
-    /* Still over cap while pinned; unpin then evict. */
+    /* Still over cap while pinned; unpin schedules Cap immediately. */
     replSuffixUnpin(5);
-    new_base = replSuffixEvictOldest(0);
-    EXPECT_EQ(15, new_base);
     EXPECT_LE(replSuffixLength(), 5);
+    EXPECT_GE(replSuffixBaseOffset(), 15);
+}
+
+/* PinAdvance only moves the floor; Cap runs on ApplyMaxBytes / Unpin / Append. */
+TEST_F(ReplSuffixTest, AdvancingPinAllowsFurtherEviction) {
+    server.repl_suffix_max_bytes = 20;
+    replSuffixShutdown();
+    replSuffixInit();
+
+    ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 0, "0123456789abcdefghij", 20));
+    replSuffixPinMin(0);
+    server.repl_suffix_max_bytes = 5;
+    EXPECT_EQ(-1, replSuffixEvictOldest(0)); /* blocked by pin at 0 */
+
+    replSuffixPinAdvance(0, 10);
+    EXPECT_EQ(0, replSuffixBaseOffset()); /* Cap not on advance */
+    EXPECT_EQ(10, replSuffixPinMinOffset());
+
+    replSuffixApplyMaxBytes(); /* Cap up to the new floor */
+    EXPECT_EQ(10, replSuffixBaseOffset());
+    EXPECT_EQ(10, replSuffixLength());
+
+    char buf[4];
+    EXPECT_EQ(4, replSuffixRead(ID_A, 10, buf, 4));
+
+    replSuffixUnpin(10);
+    EXPECT_LE(replSuffixLength(), 5);
+}
+
+/* PinAdvance keeps a continuous floor; Cap later must not pass the new pin. */
+TEST_F(ReplSuffixTest, PinAdvanceKeepsCursorUnderOverCap) {
+    server.repl_suffix_max_bytes = 20;
+    replSuffixShutdown();
+    replSuffixInit();
+
+    ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 0, "0123456789abcdefghij", 20));
+    replSuffixPinMin(0);
+    server.repl_suffix_max_bytes = 5;
+    replSuffixApplyMaxBytes();
+    EXPECT_EQ(20, replSuffixLength()); /* still pinned at 0 */
+
+    replSuffixPinAdvance(0, 4);
+    EXPECT_EQ(0, replSuffixBaseOffset()); /* no rewrite on advance */
+    EXPECT_EQ(4, replSuffixPinMinOffset());
+
+    replSuffixApplyMaxBytes();
+    EXPECT_EQ(4, replSuffixBaseOffset());
+    EXPECT_EQ(16, replSuffixLength());
+
+    char buf[4];
+    EXPECT_EQ(4, replSuffixRead(ID_A, 4, buf, 4));
+    EXPECT_EQ(0, memcmp(buf, "4567", 4));
+
+    replSuffixUnpin(4);
+    EXPECT_LE(replSuffixLength(), 5);
+}
+
+/* Shrink blocked by a pin must reclaim as soon as that pin is released. */
+TEST_F(ReplSuffixTest, UnpinEnforcesCapAfterBlockedShrink) {
+    server.repl_suffix_max_bytes = 20;
+    replSuffixShutdown();
+    replSuffixInit();
+
+    ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 0, "0123456789abcdefghij", 20));
+    replSuffixPinMin(10);
+    server.repl_suffix_max_bytes = 5;
+    replSuffixApplyMaxBytes();
+    EXPECT_EQ(10, replSuffixLength()); /* at the pin, still over the new cap */
+
+    replSuffixUnpin(10);
+    EXPECT_LE(replSuffixLength(), 5);
+}
+
+/* Cap rewrite would drop pending tail; defer while a Serve pin is active. */
+TEST_F(ReplSuffixTest, CapDefersRewriteWhilePinnedPending) {
+    server.repl_suffix_max_bytes = 40;
+    replSuffixShutdown();
+    replSuffixInit();
+
+    ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 0, "0123456789abcdefghij", 20));
+    replSuffixPinMin(10);
+    replSuffixSpillSetSyncForTest(0);
+    replSuffixSpillSetDeferBioForTest(1);
+    ASSERT_EQ(C_OK, replSuffixSpill(ID_A, 20, "wxyz", 4));
+
+    server.repl_suffix_max_bytes = 5;
+    EXPECT_EQ(-1, replSuffixEvictOldest(0)); /* pin + pending: no rewrite */
+
+    replSuffixSpillCompleteDeferredForTest();
+    replSuffixSpillPoll();
+    EXPECT_EQ(10, replSuffixEvictOldest(0)); /* pending gone: reclaim to pin */
+    EXPECT_EQ(10, replSuffixBaseOffset());
+
+    replSuffixUnpin(10);
+    EXPECT_LE(replSuffixLength(), 5);
+    replSuffixSpillSetDeferBioForTest(0);
+    replSuffixSpillSetSyncForTest(1);
+}
+
+/* Cap floor is pins only: a soft hold must not block reclaim past its offset. */
+TEST_F(ReplSuffixTest, CapReclaimsPastHoldWithoutPin) {
+    list *saved = server.catchup_holds;
+    server.catchup_holds = listCreate();
+    listSetFreeMethod(server.catchup_holds, zfree);
+
+    server.repl_suffix_max_bytes = 20;
+    replSuffixShutdown();
+    replSuffixInit();
+
+    ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 0, "0123456789abcdefghij", 20));
+    replHoldAdd("r:cap", ID_A, 5); /* needs 6; Cap may delete this hold */
+    EXPECT_EQ(6, replHoldsMinOffset());
+
+    server.repl_suffix_max_bytes = 5;
+    replSuffixApplyMaxBytes();
+    EXPECT_LE(replSuffixLength(), 5);
+    EXPECT_EQ(-1, replHoldsMinOffset()); /* SuffixBaseMoved dropped the hold */
+
+    listRelease(server.catchup_holds);
+    server.catchup_holds = saved;
 }
 
 TEST_F(ReplSuffixTest, DropClearsFiles) {

@@ -1267,6 +1267,8 @@ typedef struct ClientReplicationData {
     sds replica_nodeid;                  /* Node id in cluster mode. */
     /* Socket peer IP, cached when the replica goes ONLINE. */
     char replica_peer_ip[NET_IP_STR_LEN];
+    /* Non-zero while this client is streaming a disk-suffix gap (not ONLINE yet). */
+    int repl_catchup;
 } ClientReplicationData;
 
 typedef struct ClientModuleData {
@@ -1454,6 +1456,11 @@ static inline int getClientType(client *c) {
     if (c->flag.pubsub) return CLIENT_TYPE_PUBSUB;
     if (unlikely(c->slot_migration_job)) return isImportSlotMigrationJob(c->slot_migration_job) ? CLIENT_TYPE_SLOT_IMPORT : CLIENT_TYPE_SLOT_EXPORT;
     return CLIENT_TYPE_NORMAL;
+}
+
+/* True while streaming a disk-suffix gap (repl_catchup set, not ONLINE yet). */
+static inline int clientIsDiskCatchup(client *c) {
+    return c->repl_data && c->repl_data->repl_catchup;
 }
 
 /* When a command generates a lot of discrete elements to the client output buffer, it is much faster to
@@ -1931,6 +1938,10 @@ struct valkeyServer {
     long long stat_net_repl_input_bytes;           /* Bytes read during replication, added to stat_net_input_bytes in 'info'. */
     /* Bytes written during replication, added to stat_net_output_bytes in 'info'. */
     long long stat_net_repl_output_bytes;
+    /* Disk catch-up Serve uses the normal reply path before handoff, so those
+     * bytes miss total_net_repl_output_bytes. Bench adds these counters. */
+    long long stat_catchup_bytes_sent;
+    long long stat_catchup_disk_bytes_read;
     long long stat_net_cluster_slot_import_bytes;       /* Bytes read from slot import sources. */
     long long stat_net_cluster_slot_export_bytes;       /* Bytes written to slot export sources. */
     size_t stat_current_cow_peak;                       /* Peak size of copy on write bytes. */
@@ -3274,6 +3285,14 @@ catchupDecision catchupDecide(int history_ok, int in_ring, int too_old, int in_s
 const char *catchupDecisionName(catchupDecision d);
 int replSuffixHasRange(long long offset);
 int replSuffixServe(client *c, long long offset);
+/* One beforeSleep step. Returns non-zero if the event loop should not sleep
+ * (bytes queued this step, or waiting on in-flight spill). */
+int replSuffixServeStep(void);
+void replSuffixServeAbortAll(void);      /* Drop/backlog free: close + remove holds → FULL */
+void replSuffixServeDisconnectAll(void); /* promote/ID change: close, keep holds */
+void replSuffixServeOnClientFree(client *c);
+unsigned long replSuffixServeCount(void);
+void replHoldTouch(const char *name); /* refresh catchup-hold-ttl clock */
 int catchupSiblingHasRange(long long offset);
 int catchupRedirectServe(client *c, long long offset);
 void createReplicationBacklog(void);

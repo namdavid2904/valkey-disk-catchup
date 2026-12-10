@@ -1069,7 +1069,8 @@ static inline clientMemUsageBucket *getMemUsageBucket(size_t mem) {
 void updateClientMemoryUsage(client *c) {
     serverAssert(c->conn);
     size_t mem = getClientMemoryUsage(c, NULL);
-    int type = getClientType(c);
+    /* Disk catch-up clients are not ONLINE yet but stream like replicas. */
+    int type = clientIsDiskCatchup(c) ? CLIENT_TYPE_REPLICA : getClientType(c);
     /* Now that we have the memory used by the client, remove the old
      * value from the old category, and add it back. */
     server.stat_clients_type_memory[c->last_memory_type] -= c->last_memory_usage;
@@ -1080,7 +1081,7 @@ void updateClientMemoryUsage(client *c) {
 }
 
 int clientEvictionAllowed(client *c) {
-    if (server.maxmemory_clients == 0 || c->flag.no_evict || c->flag.fake) {
+    if (server.maxmemory_clients == 0 || c->flag.no_evict || c->flag.fake || clientIsDiskCatchup(c)) {
         return 0;
     }
     serverAssert(c->conn);
@@ -1964,6 +1965,11 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
     /* Commit completed suffix spill BIO jobs on the main thread. */
     replSuffixSpillPoll();
 
+    /* Stream in-flight DISK catch-up gaps (16 KiB steps per waiter).
+     * Only skip sleep when we queued bytes or are waiting on BIO spill —
+     * high-water / drain waits wake via writable events or hz. */
+    if (replSuffixServeStep()) dont_sleep = 1;
+
     /* Disconnect some clients if they are consuming too much memory. */
     evictClients();
 
@@ -2816,6 +2822,8 @@ void resetServerStats(void) {
     server.stat_net_repl_input_bytes = 0;
     server.bio_stat_net_repl_input_bytes = 0;
     server.stat_net_repl_output_bytes = 0;
+    server.stat_catchup_bytes_sent = 0;
+    server.stat_catchup_disk_bytes_read = 0;
     server.stat_net_cluster_slot_export_bytes = 0;
     server.stat_net_cluster_slot_import_bytes = 0;
     server.stat_unexpected_error_replies = 0;
@@ -4637,8 +4645,9 @@ int processCommand(client *c) {
 
     /* Prevent a replica from sending commands that access the keyspace.
      * The main objective here is to prevent abuse of client pause check
-     * from which replicas are exempt. */
-    if (c->flag.replica && (is_may_replicate_command || is_write_command || is_read_command)) {
+     * from which replicas are exempt. Disk catch-up clients follow the same rule. */
+    if ((c->flag.replica || clientIsDiskCatchup(c)) &&
+        (is_may_replicate_command || is_write_command || is_read_command)) {
         sds replica_err = sdsnew("Replica can't interact with the keyspace");
         rejectCommandSds(c, replica_err, 1);
         return C_OK;
@@ -4646,7 +4655,8 @@ int processCommand(client *c) {
 
     /* If the server is paused, block the client until the pause has ended. Replicas and slot
      * export clients are never paused to allow failover/slot migration to succeed. */
-    if (!c->flag.replica && (!c->slot_migration_job || isImportSlotMigrationJob(c->slot_migration_job)) &&
+    if (!c->flag.replica && !clientIsDiskCatchup(c) &&
+        (!c->slot_migration_job || isImportSlotMigrationJob(c->slot_migration_job)) &&
         ((isPausedActions(PAUSE_ACTION_CLIENT_ALL)) || ((isPausedActions(PAUSE_ACTION_CLIENT_WRITE)) && is_may_replicate_command))) {
         blockPostponeClient(c);
         return C_OK;
@@ -4780,6 +4790,8 @@ static inline int isShutdownInitiated(void) {
  * need to wait for before shutting down. Returns 1 if we're ready to shut
  * down now. */
 int isReadyToShutdown(void) {
+    /* Wait for disk catch-up streams to finish or abort. */
+    if (replSuffixServeCount()) return 0;
     if (listLength(server.replicas) == 0) return 1; /* No replicas. */
 
     listIter li;
@@ -6645,7 +6657,13 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "repl_backlog_first_byte_offset:%lld\r\n", server.repl_backlog ? server.repl_backlog->offset : 0,
                 "repl_backlog_histlen:%lld\r\n", server.repl_backlog ? server.repl_backlog->histlen : 0,
                 "catchup_holds:%lu\r\n", listLength(server.catchup_holds),
-                "catchup_holds_min_offset:%lld\r\n", replHoldsMinOffset()));
+                "catchup_holds_min_offset:%lld\r\n", replHoldsMinOffset(),
+                "repl_suffix_base_offset:%lld\r\n", replSuffixBaseOffset(),
+                "repl_suffix_length:%lld\r\n", replSuffixLength(),
+                "repl_suffix_broken:%d\r\n", replSuffixIsBroken(),
+                "repl_suffix_serve:%lu\r\n", replSuffixServeCount(),
+                "catchup_bytes_sent:%lld\r\n", server.stat_catchup_bytes_sent,
+                "catchup_disk_bytes_read:%lld\r\n", server.stat_catchup_disk_bytes_read));
     }
 
     /* CPU */
@@ -6825,8 +6843,9 @@ void monitorCommand(client *c) {
         return;
     }
 
-    /* ignore MONITOR if already replica or in monitor mode */
-    if (c->flag.replica) return;
+    /* ignore MONITOR if already replica / monitor, or mid disk catch-up:
+     * handoff would also add it to server.replicas, and free removes from one list only */
+    if (c->flag.replica || clientIsDiskCatchup(c)) return;
 
     initClientReplicationData(c);
 
