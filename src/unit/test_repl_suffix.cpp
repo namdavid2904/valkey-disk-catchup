@@ -339,6 +339,32 @@ TEST_F(ReplSuffixTest, AwaitingSpillAtCommittedEnd) {
     EXPECT_EQ(0, replSuffixAwaitingSpill(ID_A, 104));
 }
 
+/* Claimed id may end at the cursor with no pending while the other history
+ * file still has an in-flight write there — must not miss that await. */
+TEST_F(ReplSuffixTest, AwaitingSpillChecksBothHistoryFiles) {
+    memcpy(server.replid, ID_B, CONFIG_RUN_ID_SIZE + 1);
+    memcpy(server.replid2, ID_A, CONFIG_RUN_ID_SIZE + 1);
+    server.second_replid_offset = 500;
+    server.repl_suffix_max_bytes = 1024;
+    replSuffixShutdown();
+    replSuffixInit();
+    replSuffixSpillSetSyncForTest(1);
+
+    /* ID_A (replid2) committed through 104; no pending on that file. */
+    ASSERT_EQ(C_OK, replSuffixSpill(ID_A, 100, "abcd", 4));
+    EXPECT_TRUE(replSuffixContains(ID_A, 100));
+
+    /* Pending spill under primary id (ID_B) at the same cursor. */
+    replSuffixSpillSetSyncForTest(0);
+    replSuffixSpillSetDeferBioForTest(1);
+    ASSERT_EQ(C_OK, replSuffixSpill(ID_B, 104, "efgh", 4));
+    EXPECT_EQ(1, replSuffixAwaitingSpill(ID_A, 104));
+
+    replSuffixSpillCompleteDeferredForTest();
+    replSuffixSpillPoll();
+    EXPECT_EQ(0, replSuffixAwaitingSpill(ID_A, 104));
+}
+
 /* Drop while chunks are deferred: pending cleared, no broken on late complete. */
 TEST_F(ReplSuffixTest, DropInvalidatesDeferredSpill) {
     server.repl_suffix_max_bytes = 1024;
@@ -667,11 +693,10 @@ TEST_F(ReplSuffixTest, PinBlocksEvictionPastFloor) {
     EXPECT_EQ(5, replSuffixBaseOffset());
     EXPECT_EQ(15, replSuffixLength());
 
-    /* Still over cap while pinned; unpin then evict. */
+    /* Still over cap while pinned; unpin schedules Cap immediately. */
     replSuffixUnpin(5);
-    new_base = replSuffixEvictOldest(0);
-    EXPECT_EQ(15, new_base);
     EXPECT_LE(replSuffixLength(), 5);
+    EXPECT_GE(replSuffixBaseOffset(), 15);
 }
 
 /* Serve advances the pin with the cursor so Cap can reclaim streamed prefix. */
@@ -682,14 +707,32 @@ TEST_F(ReplSuffixTest, AdvancingPinAllowsFurtherEviction) {
 
     ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 0, "0123456789abcdefghij", 20));
     replSuffixPinMin(0);
+    replSuffixPinMin(10); /* advancing Serve: pin moves 0 → 10 */
     server.repl_suffix_max_bytes = 5;
-    EXPECT_EQ(-1, replSuffixEvictOldest(0)); /* pinned at 0 */
+    EXPECT_EQ(-1, replSuffixEvictOldest(0)); /* still blocked by pin at 0 */
 
-    replSuffixUnpin(0);
+    replSuffixUnpin(0); /* Cap runs on unpin but pin at 10 remains */
+    EXPECT_EQ(10, replSuffixBaseOffset());
+    EXPECT_EQ(10, replSuffixLength()); /* over cap until the last pin releases */
+
+    replSuffixUnpin(10);
+    EXPECT_LE(replSuffixLength(), 5);
+}
+
+/* Shrink blocked by a pin must reclaim as soon as that pin is released. */
+TEST_F(ReplSuffixTest, UnpinEnforcesCapAfterBlockedShrink) {
+    server.repl_suffix_max_bytes = 20;
+    replSuffixShutdown();
+    replSuffixInit();
+
+    ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 0, "0123456789abcdefghij", 20));
     replSuffixPinMin(10);
-    long long new_base = replSuffixEvictOldest(0);
-    EXPECT_EQ(10, new_base);
-    EXPECT_EQ(10, replSuffixLength());
+    server.repl_suffix_max_bytes = 5;
+    replSuffixApplyMaxBytes();
+    EXPECT_EQ(10, replSuffixLength()); /* at the pin, still over the new cap */
+
+    replSuffixUnpin(10);
+    EXPECT_LE(replSuffixLength(), 5);
 }
 
 TEST_F(ReplSuffixTest, DropClearsFiles) {

@@ -1070,7 +1070,7 @@ void updateClientMemoryUsage(client *c) {
     serverAssert(c->conn);
     size_t mem = getClientMemoryUsage(c, NULL);
     /* Disk catch-up clients are not ONLINE yet but stream like replicas. */
-    int type = (c->repl_data && c->repl_data->repl_catchup) ? CLIENT_TYPE_REPLICA : getClientType(c);
+    int type = clientIsDiskCatchup(c) ? CLIENT_TYPE_REPLICA : getClientType(c);
     /* Now that we have the memory used by the client, remove the old
      * value from the old category, and add it back. */
     server.stat_clients_type_memory[c->last_memory_type] -= c->last_memory_usage;
@@ -1081,8 +1081,7 @@ void updateClientMemoryUsage(client *c) {
 }
 
 int clientEvictionAllowed(client *c) {
-    if (server.maxmemory_clients == 0 || c->flag.no_evict || c->flag.fake ||
-        (c->repl_data && c->repl_data->repl_catchup)) {
+    if (server.maxmemory_clients == 0 || c->flag.no_evict || c->flag.fake || clientIsDiskCatchup(c)) {
         return 0;
     }
     serverAssert(c->conn);
@@ -2823,6 +2822,8 @@ void resetServerStats(void) {
     server.stat_net_repl_input_bytes = 0;
     server.bio_stat_net_repl_input_bytes = 0;
     server.stat_net_repl_output_bytes = 0;
+    server.stat_catchup_bytes_sent = 0;
+    server.stat_catchup_disk_bytes_read = 0;
     server.stat_net_cluster_slot_export_bytes = 0;
     server.stat_net_cluster_slot_import_bytes = 0;
     server.stat_unexpected_error_replies = 0;
@@ -4644,8 +4645,9 @@ int processCommand(client *c) {
 
     /* Prevent a replica from sending commands that access the keyspace.
      * The main objective here is to prevent abuse of client pause check
-     * from which replicas are exempt. */
-    if (c->flag.replica && (is_may_replicate_command || is_write_command || is_read_command)) {
+     * from which replicas are exempt. Disk catch-up clients follow the same rule. */
+    if ((c->flag.replica || clientIsDiskCatchup(c)) &&
+        (is_may_replicate_command || is_write_command || is_read_command)) {
         sds replica_err = sdsnew("Replica can't interact with the keyspace");
         rejectCommandSds(c, replica_err, 1);
         return C_OK;
@@ -4653,7 +4655,8 @@ int processCommand(client *c) {
 
     /* If the server is paused, block the client until the pause has ended. Replicas and slot
      * export clients are never paused to allow failover/slot migration to succeed. */
-    if (!c->flag.replica && (!c->slot_migration_job || isImportSlotMigrationJob(c->slot_migration_job)) &&
+    if (!c->flag.replica && !clientIsDiskCatchup(c) &&
+        (!c->slot_migration_job || isImportSlotMigrationJob(c->slot_migration_job)) &&
         ((isPausedActions(PAUSE_ACTION_CLIENT_ALL)) || ((isPausedActions(PAUSE_ACTION_CLIENT_WRITE)) && is_may_replicate_command))) {
         blockPostponeClient(c);
         return C_OK;
@@ -6658,7 +6661,9 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "repl_suffix_base_offset:%lld\r\n", replSuffixBaseOffset(),
                 "repl_suffix_length:%lld\r\n", replSuffixLength(),
                 "repl_suffix_broken:%d\r\n", replSuffixIsBroken(),
-                "repl_suffix_serve:%lu\r\n", replSuffixServeCount()));
+                "repl_suffix_serve:%lu\r\n", replSuffixServeCount(),
+                "catchup_bytes_sent:%lld\r\n", server.stat_catchup_bytes_sent,
+                "catchup_disk_bytes_read:%lld\r\n", server.stat_catchup_disk_bytes_read));
     }
 
     /* CPU */
@@ -6838,8 +6843,9 @@ void monitorCommand(client *c) {
         return;
     }
 
-    /* ignore MONITOR if already replica or in monitor mode */
-    if (c->flag.replica) return;
+    /* ignore MONITOR if already replica / monitor, or mid disk catch-up:
+     * handoff would also add it to server.replicas, and free removes from one list only */
+    if (c->flag.replica || clientIsDiskCatchup(c)) return;
 
     initClientReplicationData(c);
 
@@ -7222,8 +7228,8 @@ void dismissMemoryInChild(void) {
     /* madvise(MADV_DONTNEED) may not work if Transparent Huge Pages is enabled. */
     if (server.thp_enabled) return;
 
-        /* Currently we use zmadvise_dontneed only when we use jemalloc with Linux.
-         * so we avoid these pointless loops when they're not going to do anything. */
+    /* Currently we use zmadvise_dontneed only when we use jemalloc with Linux.
+     * so we avoid these pointless loops when they're not going to do anything. */
 #if defined(USE_JEMALLOC) && defined(__linux__)
     listIter li;
     listNode *ln;

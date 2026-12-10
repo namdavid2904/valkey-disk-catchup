@@ -254,18 +254,6 @@ void replHoldTouch(const char *name) {
     if (ln) ((replHold *)listNodeValue(ln))->created = server.unixtime;
 }
 
-/* Raise the hold's ack floor as Serve advances so Cap eviction can reclaim
- * prefix bytes the reader no longer needs (pairs with pin advance). */
-void replHoldAdvanceAck(const char *name, long long ack_off) {
-    listNode *ln;
-    replHold *h;
-    if (!server.catchup_holds || !name) return;
-    ln = replHoldFind(name);
-    if (!ln) return;
-    h = listNodeValue(ln);
-    if (ack_off > h->ack_off) h->ack_off = ack_off;
-}
-
 /* A hold is only useful if a PSYNC from that replica could still pass the
  * history check in primaryTryPartialResynchronization(): same rule, using the
  * first offset the replica will ask for (ack_off + 1). */
@@ -407,10 +395,6 @@ unsigned long replSuffixServeCount(void) {
     return suffix_serve_waiters ? listLength(suffix_serve_waiters) : 0;
 }
 
-static int clientIsSuffixCatchup(client *c) {
-    return c && c->repl_data && c->repl_data->repl_catchup;
-}
-
 static long long replSuffixServePending(client *c) {
     return getClientOutputBufferMemoryUsage(c) + c->bufpos;
 }
@@ -523,7 +507,7 @@ int replSuffixServeStep(void) {
         client *c = lookupClientByID(w->client_id);
         long long pending, got;
 
-        if (!c || c->flag.close_asap || !clientIsSuffixCatchup(c)) {
+        if (!c || c->flag.close_asap || !clientIsDiskCatchup(c)) {
             /* Disconnect or already cleared: unpin, keep hold for reconnect. */
             replSuffixUnpin(w->pin_off);
             if (c && c->repl_data) c->repl_data->repl_catchup = 0;
@@ -578,13 +562,17 @@ int replSuffixServeStep(void) {
         }
 
         addReplyProto(c, buf, (size_t)got);
+        server.stat_catchup_disk_bytes_read += got;
+        server.stat_catchup_bytes_sent += got;
         w->cursor += got;
-        /* Advance pin + hold floor so Cap can reclaim bytes already streamed. */
+        /* Advance pin with the read cursor so Cap can reclaim streamed bytes.
+         * Do not raise the hold's ack floor here: those bytes are only queued,
+         * not replica-ACKed — a mid-Serve retry must still PSYNC from the
+         * disconnect ack. */
         if (w->cursor > w->pin_off) {
             replSuffixUnpin(w->pin_off);
             w->pin_off = w->cursor;
             replSuffixPinMin(w->pin_off);
-            if (w->cursor > 0) replHoldAdvanceAck(w->name, w->cursor - 1);
         }
         replHoldTouch(w->name);
         w->last_progress_us = now_us;
@@ -616,7 +604,7 @@ void replSuffixServeOnClientFree(client *c) {
     listIter li;
     listNode *ln;
 
-    if (!clientIsSuffixCatchup(c) || !suffix_serve_waiters) return;
+    if (!clientIsDiskCatchup(c) || !suffix_serve_waiters) return;
     listRewind(suffix_serve_waiters, &li);
     while ((ln = listNext(&li)) != NULL) {
         replSuffixServeWaiter *w = listNodeValue(ln);
@@ -1662,8 +1650,8 @@ int startBgsaveForReplication(int mincapa, int req, int rdbver) {
 
 /* SYNC and PSYNC command implementation. */
 void syncCommand(client *c) {
-    /* ignore SYNC if already replica or in monitor mode */
-    if (c->flag.replica) return;
+    /* ignore SYNC if already replica / monitor, or still catching up from disk */
+    if (c->flag.replica || clientIsDiskCatchup(c)) return;
 
     initClientReplicationData(c);
 
@@ -2660,6 +2648,9 @@ void changeReplicationId(void) {
     getRandomHexChars(server.replid, CONFIG_RUN_ID_SIZE);
     server.replid[CONFIG_RUN_ID_SIZE] = '\0';
     replHoldsPrune(); /* Holds on the old history may no longer be valid. */
+    /* Serve may be paused at high-water without Reading; drop it so a stalled
+     * waiter cannot keep streaming under the retired id. */
+    replSuffixServeDisconnectAll();
 }
 
 /* Clear (invalidate) the secondary replication ID. This happens, for
@@ -5207,10 +5198,10 @@ void replicaofCommand(client *c) {
     } else {
         long port;
 
-        if (c->flag.replica) {
-            /* If a client is already a replica they cannot run this command,
-             * because it involves flushing all replicas (including this
-             * client) */
+        if (c->flag.replica || clientIsDiskCatchup(c)) {
+            /* If a client is already a replica (or mid disk catch-up) they
+             * cannot run this command, because it involves flushing all
+             * replicas (including this client). */
             addReplyError(c, "Command is not valid when client is a replica.");
             return;
         }

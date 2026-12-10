@@ -1458,6 +1458,11 @@ static inline int getClientType(client *c) {
     return CLIENT_TYPE_NORMAL;
 }
 
+/* True while streaming a disk-suffix gap (repl_catchup set, not ONLINE yet). */
+static inline int clientIsDiskCatchup(client *c) {
+    return c->repl_data && c->repl_data->repl_catchup;
+}
+
 /* When a command generates a lot of discrete elements to the client output buffer, it is much faster to
  * skip certain types of initialization. This type is used to indicate a client that has been initialized
  * and can be used with addWritePreparedReply* functions. A client can be cast into this type with
@@ -1933,6 +1938,10 @@ struct valkeyServer {
     long long stat_net_repl_input_bytes;           /* Bytes read during replication, added to stat_net_input_bytes in 'info'. */
     /* Bytes written during replication, added to stat_net_output_bytes in 'info'. */
     long long stat_net_repl_output_bytes;
+    /* Disk catch-up Serve uses the normal reply path before handoff, so those
+     * bytes miss total_net_repl_output_bytes. Bench adds these counters. */
+    long long stat_catchup_bytes_sent;
+    long long stat_catchup_disk_bytes_read;
     long long stat_net_cluster_slot_import_bytes;       /* Bytes read from slot import sources. */
     long long stat_net_cluster_slot_export_bytes;       /* Bytes written to slot export sources. */
     size_t stat_current_cow_peak;                       /* Peak size of copy on write bytes. */
@@ -3283,8 +3292,7 @@ void replSuffixServeAbortAll(void);      /* Drop/backlog free: close + remove ho
 void replSuffixServeDisconnectAll(void); /* promote/ID change: close, keep holds */
 void replSuffixServeOnClientFree(client *c);
 unsigned long replSuffixServeCount(void);
-void replHoldTouch(const char *name);                         /* refresh catchup-hold-ttl clock */
-void replHoldAdvanceAck(const char *name, long long ack_off); /* raise hold floor as Serve advances */
+void replHoldTouch(const char *name); /* refresh catchup-hold-ttl clock */
 int catchupSiblingHasRange(long long offset);
 int catchupRedirectServe(client *c, long long offset);
 void createReplicationBacklog(void);

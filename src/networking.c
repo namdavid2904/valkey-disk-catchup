@@ -6245,7 +6245,9 @@ int checkClientOutputBufferLimits(client *c) {
     if (used_mem > REPLY_BUFFER_SIZE_UNAUTHENTICATED_CLIENT && authRequired(c) && !clientEverAuthenticated(c))
         return 1;
 
-    class = getClientType(c);
+    /* A replica catching up from disk is limited as a replica, though its gap
+     * sits in the reply buffer until handoff. */
+    class = clientIsDiskCatchup(c) ? CLIENT_TYPE_REPLICA : getClientType(c);
     /* For the purpose of output buffer limiting, primaries are handled
      * like normal clients. */
     if (class == CLIENT_TYPE_PRIMARY) class = CLIENT_TYPE_NORMAL;

@@ -51,20 +51,29 @@ proc recover_replica {primary replica replica_pid primary_host primary_port} {
     wait_replica_acked $primary
 }
 
-# Pause the online replica, spill past the held offset, then PSYNC from a
-# deferred client that does not read. Must wait for the in-memory backlog to
-# drop the ack (not just leftover suffix files) or CONTINUE is MEMORY and
-# repl_suffix_serve stays 0. Unread output keeps Serve enrolled until close.
+# Spill past Serve's 1 MiB high-water (plus typical TCP window) so an unread
+# deferred client cannot absorb the whole gap into kernel buffers and finish
+# Serve before the test asserts.
+proc write_past_backlog_stall_serve {primary} {
+    set val [string repeat x 512]
+    for {set i 0} {$i < 8000} {incr i} { $primary set gap$i $val }
+}
+
+# Pause the online replica, spill a large gap past the held offset, then PSYNC
+# from a deferred client that does not read. Wait for backlog trim (not just
+# leftover suffix files) or CONTINUE is MEMORY. Raise the cap so Cap does not
+# shrink the stall gap away before Serve enrolls.
 proc start_deferred_disk_serve {primary replica_pid replica_port primary_dir} {
     set ack [replica_ack_offset $primary]
+    $primary config set repl-suffix-max-bytes 8388608
     disconnect_paused_replica $primary $replica_pid
-    write_past_backlog $primary
-    wait_for_condition 100 100 {
+    write_past_backlog_stall_serve $primary
+    wait_for_condition 200 100 {
         [status $primary repl_backlog_first_byte_offset] > [expr {$ack + 1}] &&
         [llength [suffix_dat_files $primary_dir]] >= 1 &&
-        [status $primary repl_suffix_length] > 0
+        [status $primary repl_suffix_length] > 1048576
     } else {
-        fail "Backlog did not trim past held offset before deferred DISK Serve"
+        fail "Backlog did not trim / spill a stall-sized gap before deferred DISK Serve"
     }
 
     set rd [valkey_deferring_client -1]
@@ -295,146 +304,197 @@ start_server {tags {"repl"} overrides {save {} repl-suffix-max-bytes 1048576 rep
             recover_replica $primary $replica $replica_pid $primary_host $primary_port
             set partial_before [status $primary sync_partial_ok]
             set full_before [status $primary sync_full]
+            set rd {}
 
-            set rd [start_deferred_disk_serve $primary $replica_pid $replica_port $primary_dir]
-            catch {$rd close}
-            wait_for_condition 50 100 {
-                [status $primary repl_suffix_serve] == 0
-            } else {
-                fail "Serve did not end after client close"
-            }
-            assert_equal 1 [status $primary catchup_holds]
+            try {
+                set rd [start_deferred_disk_serve $primary $replica_pid $replica_port $primary_dir]
+                # Unread deferred client keeps Serve enrolled through this assert.
+                assert {[status $primary repl_suffix_serve] >= 1}
+                assert_equal 1 [status $primary catchup_holds]
+                $rd close
+                set rd {}
+                wait_for_condition 50 100 {
+                    [status $primary repl_suffix_serve] == 0
+                } else {
+                    fail "Serve did not end after client close"
+                }
+                assert_equal 1 [status $primary catchup_holds]
 
-            resume_process $replica_pid
-            wait_for_condition 200 100 {
-                [status $primary sync_partial_ok] >= $partial_before + 1 &&
-                [status $primary connected_slaves] == 1
-            } else {
-                fail "Replica did not DISK retry after mid-Serve disconnect"
+                resume_process $replica_pid
+                wait_for_condition 200 100 {
+                    [status $primary sync_partial_ok] >= $partial_before + 1 &&
+                    [status $primary connected_slaves] == 1
+                } else {
+                    fail "Replica did not DISK retry after mid-Serve disconnect"
+                }
+                assert_equal $full_before [status $primary sync_full]
+                wait_replica_online $primary
+            } finally {
+                catch {$rd close}
+                catch {resume_process $replica_pid}
             }
-            assert_equal $full_before [status $primary sync_full]
-            wait_replica_online $primary
         }
 
         test {Shrink max-bytes during Serve respects pin} {
             recover_replica $primary $replica $replica_pid $primary_host $primary_port
-            set rd [start_deferred_disk_serve $primary $replica_pid $replica_port $primary_dir]
-            set len_before [status $primary repl_suffix_length]
-            set base_before [status $primary repl_suffix_base_offset]
+            set rd {}
+            try {
+                set rd [start_deferred_disk_serve $primary $replica_pid $replica_port $primary_dir]
+                set len_before [status $primary repl_suffix_length]
+                set base_before [status $primary repl_suffix_base_offset]
+                set hold_min [status $primary catchup_holds_min_offset]
 
-            $primary config set repl-suffix-max-bytes 1024
-            # Pin must keep some payload readable for the active Serve cursor.
-            assert {[status $primary repl_suffix_serve] >= 1}
-            assert {[status $primary repl_suffix_base_offset] >= $base_before}
-            assert {[status $primary repl_suffix_length] > 0}
-            assert {[status $primary repl_suffix_length] <= $len_before}
+                $primary config set repl-suffix-max-bytes 1024
+                # Pin keeps Serve readable; hold ack stays at the disconnect offset.
+                assert {[status $primary repl_suffix_serve] >= 1}
+                assert {[status $primary repl_suffix_base_offset] >= $base_before}
+                assert {[status $primary repl_suffix_length] > 0}
+                assert {[status $primary repl_suffix_length] <= $len_before}
+                assert {[status $primary catchup_holds_min_offset] == $hold_min}
 
-            catch {$rd close}
-            resume_process $replica_pid
-            wait_replica_online $primary
-            $primary config set repl-suffix-max-bytes 1048576
+                $rd close
+                set rd {}
+                resume_process $replica_pid
+                wait_replica_online $primary
+                $primary config set repl-suffix-max-bytes 1048576
+            } finally {
+                catch {$rd close}
+                catch {resume_process $replica_pid}
+                catch {$primary config set repl-suffix-max-bytes 1048576}
+            }
         }
 
         test {Replication ID change aborts in-flight Serve} {
             recover_replica $primary $replica $replica_pid $primary_host $primary_port
-            set rd [start_deferred_disk_serve $primary $replica_pid $replica_port $primary_dir]
+            set rd {}
+            try {
+                set rd [start_deferred_disk_serve $primary $replica_pid $replica_port $primary_dir]
+                assert {[status $primary repl_suffix_serve] >= 1}
 
-            $primary debug change-repl-id
-            wait_for_condition 50 100 {
-                [status $primary repl_suffix_serve] == 0
-            } else {
-                fail "Serve was not aborted on replication ID change"
-            }
-            catch {$rd close}
+                $primary debug change-repl-id
+                wait_for_condition 50 100 {
+                    [status $primary repl_suffix_serve] == 0
+                } else {
+                    fail "Serve was not aborted on replication ID change"
+                }
+                catch {$rd close}
+                set rd {}
 
-            set full_before [status $primary sync_full]
-            resume_process $replica_pid
-            wait_for_condition 100 100 {
-                [status $primary sync_full] >= $full_before + 1
-            } else {
-                fail "Replica did not FULL after primary ID change"
+                set full_before [status $primary sync_full]
+                resume_process $replica_pid
+                wait_for_condition 100 100 {
+                    [status $primary sync_full] >= $full_before + 1
+                } else {
+                    fail "Replica did not FULL after primary ID change"
+                }
+                wait_replica_online $primary
+            } finally {
+                catch {$rd close}
+                catch {resume_process $replica_pid}
             }
-            wait_replica_online $primary
         }
 
         test {CONFIG SET max-bytes 0 drops suffix; later reconnect is FULL} {
             recover_replica $primary $replica $replica_pid $primary_host $primary_port
-            set full_before [status $primary sync_full]
+            try {
+                set full_before [status $primary sync_full]
 
-            disconnect_paused_replica $primary $replica_pid
-            write_past_backlog $primary
-            wait_for_condition 50 100 {
-                [llength [suffix_dat_files $primary_dir]] >= 1
-            } else {
-                fail "Suffix did not spill before disable"
-            }
+                disconnect_paused_replica $primary $replica_pid
+                write_past_backlog $primary
+                wait_for_condition 50 100 {
+                    [status $primary repl_backlog_first_byte_offset] > 0 &&
+                    [llength [suffix_dat_files $primary_dir]] >= 1
+                } else {
+                    fail "Suffix did not spill before disable"
+                }
 
-            $primary config set repl-suffix-max-bytes 0
-            wait_for_condition 50 100 {
-                [suffix_dat_files $primary_dir] eq {}
-            } else {
-                fail "Suffix files were not dropped on disable"
-            }
+                $primary config set repl-suffix-max-bytes 0
+                wait_for_condition 50 100 {
+                    [suffix_dat_files $primary_dir] eq {}
+                } else {
+                    fail "Suffix files were not dropped on disable"
+                }
 
-            resume_process $replica_pid
-            wait_for_condition 100 100 {
-                [status $primary sync_full] == $full_before + 1
-            } else {
-                fail "Replica did not FULL after suffix disabled"
+                resume_process $replica_pid
+                wait_for_condition 100 100 {
+                    [status $primary sync_full] == $full_before + 1
+                } else {
+                    fail "Replica did not FULL after suffix disabled"
+                }
+                wait_replica_online $primary
+                $primary config set repl-suffix-max-bytes 1048576
+            } finally {
+                catch {resume_process $replica_pid}
+                catch {$primary config set repl-suffix-max-bytes 1048576}
             }
-            wait_replica_online $primary
-            $primary config set repl-suffix-max-bytes 1048576
         }
 
         test {CONFIG SET max-bytes 0 aborts in-flight DISK Serve} {
             recover_replica $primary $replica $replica_pid $primary_host $primary_port
-            set full_before [status $primary sync_full]
-            set rd [start_deferred_disk_serve $primary $replica_pid $replica_port $primary_dir]
+            set rd {}
+            try {
+                set full_before [status $primary sync_full]
+                set rd [start_deferred_disk_serve $primary $replica_pid $replica_port $primary_dir]
+                assert {[status $primary repl_suffix_serve] >= 1}
 
-            $primary config set repl-suffix-max-bytes 0
-            wait_for_condition 50 100 {
-                [status $primary repl_suffix_serve] == 0 &&
-                [suffix_dat_files $primary_dir] eq {}
-            } else {
-                fail "In-flight DISK Serve was not aborted on disable"
-            }
-            catch {$rd close}
+                $primary config set repl-suffix-max-bytes 0
+                wait_for_condition 50 100 {
+                    [status $primary repl_suffix_serve] == 0 &&
+                    [suffix_dat_files $primary_dir] eq {}
+                } else {
+                    fail "In-flight DISK Serve was not aborted on disable"
+                }
+                catch {$rd close}
+                set rd {}
 
-            resume_process $replica_pid
-            wait_for_condition 100 100 {
-                [status $primary sync_full] >= $full_before + 1
-            } else {
-                fail "Replica did not FULL after in-flight Serve abort"
+                resume_process $replica_pid
+                wait_for_condition 100 100 {
+                    [status $primary sync_full] >= $full_before + 1
+                } else {
+                    fail "Replica did not FULL after in-flight Serve abort"
+                }
+                wait_replica_online $primary
+                $primary config set repl-suffix-max-bytes 1048576
+            } finally {
+                catch {$rd close}
+                catch {resume_process $replica_pid}
+                catch {$primary config set repl-suffix-max-bytes 1048576}
             }
-            wait_replica_online $primary
-            $primary config set repl-suffix-max-bytes 1048576
         }
 
         test {Dual-channel capa still allows DISK when not RDB-associated} {
             recover_replica $primary $replica $replica_pid $primary_host $primary_port
-            $primary config set dual-channel-replication-enabled yes
-            $replica config set dual-channel-replication-enabled yes
-            set full_before [status $primary sync_full]
+            try {
+                $primary config set dual-channel-replication-enabled yes
+                $replica config set dual-channel-replication-enabled yes
+                set full_before [status $primary sync_full]
+                set ack [replica_ack_offset $primary]
 
-            disconnect_paused_replica $primary $replica_pid
-            write_past_backlog $primary
-            wait_for_condition 50 100 {
-                [llength [suffix_dat_files $primary_dir]] >= 1
-            } else {
-                fail "Suffix did not spill for dual-channel capa test"
-            }
+                disconnect_paused_replica $primary $replica_pid
+                write_past_backlog $primary
+                wait_for_condition 100 100 {
+                    [status $primary repl_backlog_first_byte_offset] > [expr {$ack + 1}] &&
+                    [llength [suffix_dat_files $primary_dir]] >= 1
+                } else {
+                    fail "Suffix did not spill for dual-channel capa test"
+                }
 
-            resume_process $replica_pid
-            wait_for_condition 200 100 {
-                [status $primary connected_slaves] == 1 &&
-                [status $primary sync_full] == $full_before
-            } else {
-                fail "Dual-channel-capable replica did not DISK without FULL"
+                resume_process $replica_pid
+                wait_for_condition 200 100 {
+                    [status $primary connected_slaves] == 1 &&
+                    [status $primary sync_full] == $full_before
+                } else {
+                    fail "Dual-channel-capable replica did not DISK without FULL"
+                }
+                wait_replica_online $primary
+                wait_for_ofs_sync $primary $replica
+                $primary config set dual-channel-replication-enabled no
+                $replica config set dual-channel-replication-enabled no
+            } finally {
+                catch {resume_process $replica_pid}
+                catch {$primary config set dual-channel-replication-enabled no}
+                catch {$replica config set dual-channel-replication-enabled no}
             }
-            wait_replica_online $primary
-            wait_for_ofs_sync $primary $replica
-            $primary config set dual-channel-replication-enabled no
-            $replica config set dual-channel-replication-enabled no
         }
     }
 }

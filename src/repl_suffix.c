@@ -704,35 +704,34 @@ long long replSuffixRead(const char *replid, long long offset, char *buf, long l
     return n;
 }
 
-/* Resolve the open file Read would use for offset when Contains is false
- * (EOF / pending). NULL if no candidate. */
-static replSuffixFile *replSuffixFileForAwait(const char *replid, long long offset) {
+static int replSuffixFileEndsAt(replSuffixFile *f, long long offset) {
+    return f && f->open && offset == f->base_offset + f->payload_len;
+}
+
+/* True when any history-eligible file ends at offset with BIO still pending.
+ * Do not stop at the first EOF match: after failover the claimed id's file may
+ * end here with pending_len 0 while server.replid still has an in-flight write. */
+int replSuffixAwaitingSpill(const char *replid, long long offset) {
     replSuffixFile *f;
 
-    if (!suffix.ready || replSuffixDisabled() || !replid) return NULL;
-    if (!replSuffixIdIsCurrent(replid)) return NULL;
+    if (!suffix.ready || replSuffixDisabled() || !replid) return 0;
+    if (!replSuffixIdIsCurrent(replid)) return 0;
 
     f = replSuffixFind(replid);
-    if (f && f->open && offset == f->base_offset + f->payload_len) {
-        if (replSuffixIsReplid2(replid) && !replSuffixReplid2OffsetAllowed(offset)) return NULL;
-        return f;
-    }
-    /* Same fallback order as Read: spill lives under server.replid after failover. */
+    if (replSuffixFileEndsAt(f, offset) &&
+        !(replSuffixIsReplid2(replid) && !replSuffixReplid2OffsetAllowed(offset)) && f->pending_len > 0)
+        return 1;
+
     if (memcmp(replid, server.replid, CONFIG_RUN_ID_SIZE) != 0) {
         f = replSuffixFind(server.replid);
-        if (f && f->open && offset == f->base_offset + f->payload_len) return f;
+        if (replSuffixFileEndsAt(f, offset) && f->pending_len > 0) return 1;
     }
     if (replSuffixIsReplid2(server.replid2) && memcmp(replid, server.replid2, CONFIG_RUN_ID_SIZE) != 0 &&
         replSuffixReplid2OffsetAllowed(offset)) {
         f = replSuffixFind(server.replid2);
-        if (f && f->open && offset == f->base_offset + f->payload_len) return f;
+        if (replSuffixFileEndsAt(f, offset) && f->pending_len > 0) return 1;
     }
-    return NULL;
-}
-
-int replSuffixAwaitingSpill(const char *replid, long long offset) {
-    replSuffixFile *f = replSuffixFileForAwait(replid, offset);
-    return f && f->pending_len > 0;
+    return 0;
 }
 
 /* Drop reservations for in-flight BIO chunks of one replid. Gap / empty-current
@@ -1068,6 +1067,12 @@ long long replSuffixEvictOldest(long long need_bytes) {
 
     long long new_base = f->base_offset + drop;
     long long floor = replSuffixPinFloor();
+    /* Holds keep a retry offset (replHoldsMinOffset is already ack+1). Cap must
+     * not move past that or the hold is deleted and a mid-Serve reconnect can
+     * only FULL. Pins alone are not enough: Serve advances the pin with the
+     * read cursor before the replica ACKs those bytes. */
+    long long hold_floor = replHoldsMinOffset();
+    if (hold_floor >= 0 && hold_floor < floor) floor = hold_floor;
     if (new_base > floor) new_base = floor;
     if (new_base <= f->base_offset) return -1;
     if (new_base > f->base_offset + f->payload_len) new_base = f->base_offset + f->payload_len;
@@ -1131,6 +1136,8 @@ void replSuffixUnpin(long long offset) {
         if (suffix.pins[i] == offset) {
             suffix.pins[i] = suffix.pins[suffix.pin_count - 1];
             suffix.pin_count--;
+            /* A shrink may have been blocked by this pin; reclaim now. */
+            replSuffixEnforceCap();
             return;
         }
     }
