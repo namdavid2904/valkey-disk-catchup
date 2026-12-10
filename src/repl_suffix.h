@@ -75,9 +75,11 @@ int replSuffixAppend(const char *replid, long long offset, const char *data, siz
 long long replSuffixEvictOldest(long long need_bytes);
 
 /* Pin the lowest offset an in-flight reader still needs; unpin when done.
- * Cap eviction must not move the base past any active pin. */
+ * Cap eviction must not move the base past any active pin. Advance moves an
+ * existing pin forward without a Cap window where the floor is briefly gone. */
 void replSuffixPinMin(long long offset);
 void replSuffixUnpin(long long offset);
+void replSuffixPinAdvance(long long old_off, long long new_off);
 
 long long replSuffixBaseOffset(void); /* -1 if none */
 long long replSuffixLength(void);     /* payload bytes; 0 if none */

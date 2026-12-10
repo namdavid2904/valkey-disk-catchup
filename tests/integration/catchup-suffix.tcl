@@ -375,6 +375,7 @@ start_server {tags {"repl"} overrides {save {} repl-suffix-max-bytes 1048576 rep
                 set rd [start_deferred_disk_serve $primary $replica_pid $replica_port $primary_dir]
                 set len_before [status $primary repl_suffix_length]
                 set base_before [status $primary repl_suffix_base_offset]
+                set full_before [status $primary sync_full]
 
                 $primary config set repl-suffix-max-bytes 1024
                 # Pin keeps Serve readable; Cap may reclaim past a soft hold.
@@ -383,12 +384,32 @@ start_server {tags {"repl"} overrides {save {} repl-suffix-max-bytes 1048576 rep
                 assert {[status $primary repl_suffix_length] > 0}
                 assert {[status $primary repl_suffix_length] <= $len_before}
 
+                # Drain the same Serve connection: Cap must not kill the reader
+                # while the pin advances under the shrunk max-bytes.
+                set fd [$rd channel]
+                fconfigure $fd -blocking 0
+                set tries 200
+                while {$tries > 0} {
+                    catch {read $fd}
+                    if {[status $primary repl_suffix_serve] == 0 &&
+                        [status $primary connected_slaves] >= 1} {
+                        break
+                    }
+                    after 50
+                    incr tries -1
+                }
+                if {$tries == 0} {
+                    fail "Serve did not finish online after shrink under Cap pressure"
+                }
+                fconfigure $fd -blocking 1
+                assert_equal $full_before [status $primary sync_full]
+                # After handoff, hold+pin are gone; Cap must fit max-bytes.
+                assert {[status $primary repl_suffix_length] <= 1024}
+
                 $rd close
                 set rd {}
                 resume_process $replica_pid
                 wait_replica_online $primary
-                # After handoff, hold+pin are gone; Cap must fit max-bytes.
-                assert {[status $primary repl_suffix_length] <= 1024}
                 $primary config set repl-suffix-max-bytes 1048576
             } finally {
                 catch {$rd close}

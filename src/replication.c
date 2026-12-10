@@ -570,13 +570,13 @@ int replSuffixServeStep(void) {
         server.stat_catchup_bytes_sent += got;
         w->cursor += got;
         /* Advance pin with the read cursor so Cap can reclaim streamed bytes.
+         * PinAdvance keeps a continuous floor (no Cap gap between unpin/pin).
          * Do not raise the hold's ack floor here: those bytes are only queued,
          * not replica-ACKed — a mid-Serve retry must still PSYNC from the
          * disconnect ack. */
         if (w->cursor > w->pin_off) {
-            replSuffixUnpin(w->pin_off);
+            replSuffixPinAdvance(w->pin_off, w->cursor);
             w->pin_off = w->cursor;
-            replSuffixPinMin(w->pin_off);
         }
         replHoldTouch(w->name);
         w->last_progress_us = now_us;

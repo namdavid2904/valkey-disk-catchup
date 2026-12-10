@@ -707,15 +707,42 @@ TEST_F(ReplSuffixTest, AdvancingPinAllowsFurtherEviction) {
 
     ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 0, "0123456789abcdefghij", 20));
     replSuffixPinMin(0);
-    replSuffixPinMin(10); /* advancing Serve: pin moves 0 → 10 */
     server.repl_suffix_max_bytes = 5;
-    EXPECT_EQ(-1, replSuffixEvictOldest(0)); /* still blocked by pin at 0 */
+    EXPECT_EQ(-1, replSuffixEvictOldest(0)); /* blocked by pin at 0 */
 
-    replSuffixUnpin(0); /* Cap runs on unpin but pin at 10 remains */
+    replSuffixPinAdvance(0, 10); /* Cap reclaims up to the new floor */
     EXPECT_EQ(10, replSuffixBaseOffset());
     EXPECT_EQ(10, replSuffixLength()); /* over cap until the last pin releases */
 
+    char buf[4];
+    EXPECT_EQ(4, replSuffixRead(ID_A, 10, buf, 4)); /* cursor still readable */
+
     replSuffixUnpin(10);
+    EXPECT_LE(replSuffixLength(), 5);
+}
+
+/* Unpin+PinMin would Cap with no floor; PinAdvance must keep the cursor covered. */
+TEST_F(ReplSuffixTest, PinAdvanceKeepsCursorUnderOverCap) {
+    server.repl_suffix_max_bytes = 20;
+    replSuffixShutdown();
+    replSuffixInit();
+
+    ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 0, "0123456789abcdefghij", 20));
+    replSuffixPinMin(0);
+    server.repl_suffix_max_bytes = 5;
+    replSuffixApplyMaxBytes();
+    EXPECT_EQ(20, replSuffixLength()); /* still pinned at 0 */
+
+    /* Advance only 4 bytes: Cap must not jump past the new pin to fit max-bytes. */
+    replSuffixPinAdvance(0, 4);
+    EXPECT_EQ(4, replSuffixBaseOffset());
+    EXPECT_EQ(16, replSuffixLength());
+
+    char buf[4];
+    EXPECT_EQ(4, replSuffixRead(ID_A, 4, buf, 4));
+    EXPECT_EQ(0, memcmp(buf, "4567", 4));
+
+    replSuffixUnpin(4);
     EXPECT_LE(replSuffixLength(), 5);
 }
 
