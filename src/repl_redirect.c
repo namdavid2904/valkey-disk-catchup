@@ -330,15 +330,17 @@ static int redirectApplyBytes(const char *buf, size_t len) {
     primary->querybuf = sdscatlen(primary->querybuf, buf, len);
     primary->repl_data->read_reploff += len;
     server.stat_net_repl_input_bytes += len;
-    connection *cached_conn = primary->conn;
-    primary->conn = NULL; /* The cached client is parsed through Valkey's normal replication path. */
-    int result = processInputBuffer(primary);
-    if (result == C_OK) {
-        trimCommandQueue(primary);
-        beforeNextClient(primary);
+    if (processInputBuffer(primary) == C_ERR) {
+        if (server.cached_primary == primary) server.cached_primary = NULL;
+        return C_ERR;
     }
-    primary->conn = cached_conn;
-    return result;
+    if (primary->flag.close_asap || primary->flag.close_after_reply) {
+        replicationDiscardCachedPrimary();
+        return C_ERR;
+    }
+    trimCommandQueue(primary);
+    beforeNextClient(primary);
+    return C_OK;
 }
 
 static int redirectParseHeader(void) {
