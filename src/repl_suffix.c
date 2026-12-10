@@ -1066,13 +1066,10 @@ long long replSuffixEvictOldest(long long need_bytes) {
     if (drop > f->payload_len) drop = f->payload_len;
 
     long long new_base = f->base_offset + drop;
+    /* Cap floor is Serve pins only. Soft hold retention yields to max-bytes:
+     * reclaim past a hold may delete it (SuffixBaseMoved) and a mid-Serve
+     * reconnect under Cap pressure may FULL. Pins keep the active reader. */
     long long floor = replSuffixPinFloor();
-    /* Holds keep a retry offset (replHoldsMinOffset is already ack+1). Cap must
-     * not move past that or the hold is deleted and a mid-Serve reconnect can
-     * only FULL. Pins alone are not enough: Serve advances the pin with the
-     * read cursor before the replica ACKs those bytes. */
-    long long hold_floor = replHoldsMinOffset();
-    if (hold_floor >= 0 && hold_floor < floor) floor = hold_floor;
     if (new_base > floor) new_base = floor;
     if (new_base <= f->base_offset) return -1;
     if (new_base > f->base_offset + f->payload_len) new_base = f->base_offset + f->payload_len;

@@ -406,8 +406,9 @@ static void replSuffixServeFail(listNode *ln, int remove_hold) {
     long long pin = w->pin_off;
     sds name = sdsdup(w->name);
     listDelNode(suffix_serve_waiters, ln);
-    replSuffixUnpin(pin);
+    /* Drop hold before Unpin so Cap-on-unpin does not race a doomed hold. */
     if (remove_hold) replHoldRemove(name);
+    replSuffixUnpin(pin);
     sdsfree(name);
     client *c = lookupClientByID(id);
     if (c) {
@@ -423,10 +424,11 @@ static void replSuffixServeHandoff(listNode *ln) {
     long long off = w->cursor;
     sds name = sdsdup(w->name);
     listDelNode(suffix_serve_waiters, ln);
-    replSuffixUnpin(pin);
 
     client *c = lookupClientByID(id);
     if (!c || !c->repl_data) {
+        /* Client gone: keep hold for reconnect; Cap may still reclaim past it. */
+        replSuffixUnpin(pin);
         sdsfree(name);
         return;
     }
@@ -439,7 +441,9 @@ static void replSuffixServeHandoff(listNode *ln) {
     c->repl_data->repl_ack_time = server.unixtime;
     c->repl_data->repl_start_cmd_stream_on_ack = 0;
     listAddNodeTail(server.replicas, c);
+    /* HoldRemove before Unpin so Cap-on-unpin can reclaim to max-bytes. */
     replHoldRemove(name);
+    replSuffixUnpin(pin);
     serverLog(LL_NOTICE, "Disk catch-up for replica %s finished; attaching backlog at offset %lld.", name, off);
     sdsfree(name);
     addReplyReplicationBacklog(c, off);

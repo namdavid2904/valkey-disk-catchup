@@ -375,20 +375,20 @@ start_server {tags {"repl"} overrides {save {} repl-suffix-max-bytes 1048576 rep
                 set rd [start_deferred_disk_serve $primary $replica_pid $replica_port $primary_dir]
                 set len_before [status $primary repl_suffix_length]
                 set base_before [status $primary repl_suffix_base_offset]
-                set hold_min [status $primary catchup_holds_min_offset]
 
                 $primary config set repl-suffix-max-bytes 1024
-                # Pin keeps Serve readable; hold ack stays at the disconnect offset.
+                # Pin keeps Serve readable; Cap may reclaim past a soft hold.
                 assert {[status $primary repl_suffix_serve] >= 1}
                 assert {[status $primary repl_suffix_base_offset] >= $base_before}
                 assert {[status $primary repl_suffix_length] > 0}
                 assert {[status $primary repl_suffix_length] <= $len_before}
-                assert {[status $primary catchup_holds_min_offset] == $hold_min}
 
                 $rd close
                 set rd {}
                 resume_process $replica_pid
                 wait_replica_online $primary
+                # After handoff, hold+pin are gone; Cap must fit max-bytes.
+                assert {[status $primary repl_suffix_length] <= 1024}
                 $primary config set repl-suffix-max-bytes 1048576
             } finally {
                 catch {$rd close}

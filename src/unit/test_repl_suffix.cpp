@@ -735,6 +735,29 @@ TEST_F(ReplSuffixTest, UnpinEnforcesCapAfterBlockedShrink) {
     EXPECT_LE(replSuffixLength(), 5);
 }
 
+/* Cap floor is pins only: a soft hold must not block reclaim past its offset. */
+TEST_F(ReplSuffixTest, CapReclaimsPastHoldWithoutPin) {
+    list *saved = server.catchup_holds;
+    server.catchup_holds = listCreate();
+    listSetFreeMethod(server.catchup_holds, zfree);
+
+    server.repl_suffix_max_bytes = 20;
+    replSuffixShutdown();
+    replSuffixInit();
+
+    ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 0, "0123456789abcdefghij", 20));
+    replHoldAdd("r:cap", ID_A, 5); /* needs 6; Cap may delete this hold */
+    EXPECT_EQ(6, replHoldsMinOffset());
+
+    server.repl_suffix_max_bytes = 5;
+    replSuffixApplyMaxBytes();
+    EXPECT_LE(replSuffixLength(), 5);
+    EXPECT_EQ(-1, replHoldsMinOffset()); /* SuffixBaseMoved dropped the hold */
+
+    listRelease(server.catchup_holds);
+    server.catchup_holds = saved;
+}
+
 TEST_F(ReplSuffixTest, DropClearsFiles) {
     ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 7, "data", 4));
     std::string path = pathFor(ID_A);
