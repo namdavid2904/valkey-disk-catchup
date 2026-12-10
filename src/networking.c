@@ -40,6 +40,7 @@
 #include "module.h"
 #include "connection.h"
 #include "zmalloc.h"
+#include "repl_fanout.h"
 #include <strings.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
@@ -2203,8 +2204,6 @@ int freeClient(client *c) {
     /* Disk catch-up: must run while c->conn is still open (for the replica's
      * address) and before freeClientReplicationData() releases its backlog. */
     replHoldOnReplicaDisconnect(c);
-    /* Mid-Serve disconnect: unpin; hold (if any) stays for a later reconnect. */
-    replSuffixServeOnClientFree(c);
 
     /* Handle slot migration connection closed. */
     if (c->slot_migration_job) {
@@ -6317,6 +6316,7 @@ int closeClientOnOutputBufferLimitReached(client *c, int async) {
         return 0;
     if (checkClientOutputBufferLimits(c)) {
         sds client = catClientInfoString(sdsempty(), c, server.hide_user_data_from_log);
+        if (clientIsDiskCatchup(c)) catchupFanoutMarkDropped(c->id);
         /* Remove RDB connection protection on COB overrun */
 
         if (async || c->flag.protected_rdb_channel) {

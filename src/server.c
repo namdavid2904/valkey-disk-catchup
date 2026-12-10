@@ -32,6 +32,7 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 #include "server.h"
+#include "repl_fanout.h"
 #include "repl_suffix.h"
 #include "connection.h"
 #include "monotonic.h"
@@ -1965,9 +1966,9 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
     /* Commit completed suffix spill BIO jobs on the main thread. */
     replSuffixSpillPoll();
 
-    /* Stream in-flight DISK catch-up gaps (16 KiB steps per waiter).
-     * Only skip sleep when we queued bytes or are waiting on BIO spill —
-     * high-water / drain waits wake via writable events or hz. */
+    /* Send the gaps of replicas catching up from disk. Only skip sleep when
+     * bytes were queued or a read waits on the BIO spill: high-water and
+     * drain waits wake via writable events or hz. */
     if (replSuffixServeStep()) dont_sleep = 1;
 
     /* Disconnect some clients if they are consuming too much memory. */
@@ -2822,8 +2823,6 @@ void resetServerStats(void) {
     server.stat_net_repl_input_bytes = 0;
     server.bio_stat_net_repl_input_bytes = 0;
     server.stat_net_repl_output_bytes = 0;
-    server.stat_catchup_bytes_sent = 0;
-    server.stat_catchup_disk_bytes_read = 0;
     server.stat_net_cluster_slot_export_bytes = 0;
     server.stat_net_cluster_slot_import_bytes = 0;
     server.stat_unexpected_error_replies = 0;
@@ -2837,6 +2836,7 @@ void resetServerStats(void) {
     server.stat_active_time = 0;
     server.el_iteration_active = false;
     lazyfreeResetStats();
+    memset(&catchupStats, 0, sizeof(catchupStats));
 }
 
 /* Make the thread killable at any time, so that kill threads functions
@@ -6643,6 +6643,15 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 replica_id++;
             }
         }
+        info = sdscatprintf(info,
+                            FMTARGS(
+                                "catchup_groups_in_progress:%lu\r\n", catchupFanoutGroupCount(),
+                                "catchup_disk_bytes_read:%lld\r\n", catchupStats.disk_bytes_read,
+                                "catchup_bytes_sent:%lld\r\n", catchupStats.bytes_sent,
+                                "catchup_shared_reads:%lld\r\n", catchupStats.groups,
+                                "catchup_waiters_coalesced:%lld\r\n", catchupStats.waiters_coalesced,
+                                "catchup_fallbacks:%lld\r\n", catchupStats.fallbacks,
+                                "catchup_stalls:%lld\r\n", catchupStats.stalls));
         info = sdscatprintf(
             info,
             FMTARGS(
@@ -6661,9 +6670,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "repl_suffix_base_offset:%lld\r\n", replSuffixBaseOffset(),
                 "repl_suffix_length:%lld\r\n", replSuffixLength(),
                 "repl_suffix_broken:%d\r\n", replSuffixIsBroken(),
-                "repl_suffix_serve:%lu\r\n", replSuffixServeCount(),
-                "catchup_bytes_sent:%lld\r\n", server.stat_catchup_bytes_sent,
-                "catchup_disk_bytes_read:%lld\r\n", server.stat_catchup_disk_bytes_read));
+                "repl_suffix_serve:%lu\r\n", replSuffixServeCount()));
     }
 
     /* CPU */

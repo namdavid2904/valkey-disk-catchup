@@ -1938,10 +1938,6 @@ struct valkeyServer {
     long long stat_net_repl_input_bytes;           /* Bytes read during replication, added to stat_net_input_bytes in 'info'. */
     /* Bytes written during replication, added to stat_net_output_bytes in 'info'. */
     long long stat_net_repl_output_bytes;
-    /* Disk catch-up Serve uses the normal reply path before handoff, so those
-     * bytes miss total_net_repl_output_bytes. Bench adds these counters. */
-    long long stat_catchup_bytes_sent;
-    long long stat_catchup_disk_bytes_read;
     long long stat_net_cluster_slot_import_bytes;       /* Bytes read from slot import sources. */
     long long stat_net_cluster_slot_export_bytes;       /* Bytes written to slot export sources. */
     size_t stat_current_cow_peak;                       /* Peak size of copy on write bytes. */
@@ -2167,6 +2163,7 @@ struct valkeyServer {
                                                  * see REPL_DISKLESS_LOAD_* enum */
     int repl_diskless_sync_delay;               /* Delay to start a diskless repl BGSAVE. */
     int repl_catchup_max_mib_per_sec;           /* Disk catch-up bandwidth cap in MiB/s, 0 = unlimited. */
+    int repl_catchup_delay_ms;                  /* Wait for more replicas to share one catch-up read. */
     int repl_diskless_sync_max_replicas;        /* Max replicas for diskless repl BGSAVE
                                                  * delay (start sooner if they all connect). */
     int dual_channel_replication;               /* Config used to determine if the replica should
@@ -3269,6 +3266,8 @@ int replicationCountAOFAcksByOffset(long long offset);
 void replicationSendNewlineToPrimary(void);
 long long replicationGetReplicaOffset(void);
 char *replicationGetReplicaName(client *c);
+void replicationCacheReplicaPeerIp(client *c);
+long long addReplyReplicationBacklog(client *c, long long offset);
 long long getPsyncInitialOffset(void);
 int replicationSetupReplicaForFullResync(client *replica, long long offset);
 void changeReplicationId(void);
@@ -3278,6 +3277,7 @@ int replHoldExists(const char *name);
 void replHoldRemove(const char *name);
 void replHoldOnReplicaDisconnect(client *c);
 int replHoldIsValid(const replHold *h);
+int replHoldsAwaited(long long start);
 void replHoldsPrune(void);
 void replHoldsClear(void);
 long long replHoldsMinOffset(void);
@@ -3289,11 +3289,9 @@ int replSuffixServe(client *c, long long offset);
 /* One beforeSleep step. Returns non-zero if the event loop should not sleep
  * (bytes queued this step, or waiting on in-flight spill). */
 int replSuffixServeStep(void);
-void replSuffixServeAbortAll(void);      /* Drop/backlog free: close + remove holds → FULL */
+void replSuffixServeAbortAll(void);      /* Suffix dropped: close + remove holds → FULL */
 void replSuffixServeDisconnectAll(void); /* promote/ID change: close, keep holds */
-void replSuffixServeOnClientFree(client *c);
 unsigned long replSuffixServeCount(void);
-void replHoldTouch(const char *name); /* refresh catchup-hold-ttl clock */
 int catchupSiblingHasRange(long long offset);
 int catchupRedirectServe(client *c, long long offset);
 void createReplicationBacklog(void);
