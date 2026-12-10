@@ -194,3 +194,26 @@ TEST_F(CatchupTest, Replid2HonoredOnlyUpToSecondOffset) {
     EXPECT_EQ(2UL, listLength(server.catchup_holds));
     EXPECT_EQ(501, replHoldsMinOffset());
 }
+
+/* A catch-up group waits only for replicas that dropped with its own and could ask for its offset. */
+TEST_F(CatchupTest, AwaitedCountsHoldsDroppedInTheSameOutage) {
+    int saved_timeout = server.repl_timeout;
+    server.repl_timeout = 60;
+    server.unixtime = 900;
+    replHoldAdd("10.0.0.9:6379", ID_A, 500); /* gone for good, long before */
+    server.unixtime = 1000;
+    replHoldAdd("10.0.0.1:6379", ID_A, 500); /* the group's own member */
+    replHoldAdd("10.0.0.2:6379", ID_A, 480); /* dropped with it, its last ACK a little older */
+    replHoldAdd("10.0.0.3:6379", ID_A, 501); /* would ask past the group's offset */
+    server.unixtime = 1060;
+    replHoldAdd("10.0.0.4:6379", ID_A, 500); /* dropped by the same outage, on its timeout */
+    server.unixtime = 1061;
+    replHoldAdd("10.0.0.5:6379", ID_A, 500);
+
+    EXPECT_EQ(3, replHoldsAwaited(501, "10.0.0.1:6379")); /* itself, .2 and .4 */
+    replHoldRemove("10.0.0.2:6379");
+    replHoldRemove("10.0.0.4:6379");
+    replHoldRemove("10.0.0.1:6379");
+    EXPECT_EQ(0, replHoldsAwaited(501, "10.0.0.1:6379")); /* no hold under the name: nobody to wait for */
+    server.repl_timeout = saved_timeout;
+}
