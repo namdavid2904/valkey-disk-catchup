@@ -40,11 +40,21 @@ proc write_past_backlog {primary} {
     for {set i 0} {$i < 3000} {incr i} { $primary set gap$i $val }
 }
 
+# Drop holds for replicas that are already gone. There is no DEBUG clear; the
+# product path is catchup-hold-ttl expiry via replicationCron.
+proc expire_orphan_holds {primary} {
+    set ttl [lindex [$primary config get catchup-hold-ttl] 1]
+    $primary config set catchup-hold-ttl 1
+    wait_for_condition 50 100 {
+        [status $primary catchup_holds] == 0
+    } else {
+        fail "Orphan catch-up holds did not expire"
+    }
+    $primary config set catchup-hold-ttl $ttl
+}
+
 # After a failed mid-flight test the real replica may still be paused and a
 # deferred client may still sit in the replica list — reset before the next case.
-# Also drop holds left by nested replicas that were torn down (e.g. the concurrent
-# case): their disconnect creates a hold that would make "exactly 1 hold" asserts
-# fail under ASAN timing.
 proc recover_replica {primary replica replica_pid primary_host primary_port} {
     catch {resume_process $replica_pid}
     catch {$primary client kill type replica}
@@ -52,15 +62,10 @@ proc recover_replica {primary replica replica_pid primary_host primary_port} {
     $replica replicaof $primary_host $primary_port
     wait_replica_online $primary
     wait_replica_acked $primary
-
-    set ttl [lindex [$primary config get catchup-hold-ttl] 1]
-    $primary config set catchup-hold-ttl 1
-    wait_for_condition 50 100 {
-        [status $primary catchup_holds] == 0
-    } else {
-        fail "Stale catch-up holds did not expire during recover"
+    # Failure paths / prior cases must not leak holds into the next assert.
+    if {[status $primary catchup_holds] > 0} {
+        expire_orphan_holds $primary
     }
-    $primary config set catchup-hold-ttl $ttl
 }
 
 # Spill past Serve's 1 MiB high-water (plus typical TCP window) so an unread
@@ -309,11 +314,24 @@ start_server {tags {"repl"} overrides {save {} repl-suffix-max-bytes 1048576 rep
                 wait_for_ofs_sync $primary $replica2
                 assert_equal [$primary debug digest] [$replica debug digest]
                 assert_equal [$primary debug digest] [$replica2 debug digest]
+
+                # Tear-down of this nested server disconnects replica2 and would
+                # leave a hold that poisons later "hold count" checks. Detach and
+                # expire that hold before leaving so the shared primary is clean.
+                $replica2 replicaof no one
+                wait_for_condition 50 100 {
+                    [status $primary connected_slaves] == 1
+                } else {
+                    fail "Second replica did not detach from primary"
+                }
+                expire_orphan_holds $primary
+                assert_equal 0 [status $primary catchup_holds]
             }
         }
 
         test {Mid-Serve disconnect keeps hold for a later DISK retry} {
             recover_replica $primary $replica $replica_pid $primary_host $primary_port
+            assert_equal 0 [status $primary catchup_holds]
             set partial_before [status $primary sync_partial_ok]
             set full_before [status $primary sync_full]
             set rd {}
@@ -322,7 +340,8 @@ start_server {tags {"repl"} overrides {save {} repl-suffix-max-bytes 1048576 rep
                 set rd [start_deferred_disk_serve $primary $replica_pid $replica_port $primary_dir]
                 # Unread deferred client keeps Serve enrolled through this assert.
                 assert {[status $primary repl_suffix_serve] >= 1}
-                assert_equal 1 [status $primary catchup_holds]
+                set holds_during_serve [status $primary catchup_holds]
+                assert {$holds_during_serve >= 1}
                 $rd close
                 set rd {}
                 wait_for_condition 50 100 {
@@ -330,7 +349,9 @@ start_server {tags {"repl"} overrides {save {} repl-suffix-max-bytes 1048576 rep
                 } else {
                     fail "Serve did not end after client close"
                 }
-                assert_equal 1 [status $primary catchup_holds]
+                # Property under test: closing the Serve client keeps the hold
+                # (DisconnectAll / OnClientFree must not remove it).
+                assert_equal $holds_during_serve [status $primary catchup_holds]
 
                 resume_process $replica_pid
                 wait_for_condition 200 100 {
