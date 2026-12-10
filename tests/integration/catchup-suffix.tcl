@@ -384,13 +384,16 @@ start_server {tags {"repl"} overrides {save {} repl-suffix-max-bytes 1048576 rep
                 assert {[status $primary repl_suffix_length] > 0}
                 assert {[status $primary repl_suffix_length] <= $len_before}
 
-                # Drain the same Serve connection: Cap must not kill the reader
-                # while the pin advances under the shrunk max-bytes.
+                # Drain the same Serve connection under Cap + live writes: spill
+                # must follow the Serve pin even if Cap dropped the retry hold.
                 set fd [$rd channel]
                 fconfigure $fd -blocking 0
                 set tries 200
+                set i 0
                 while {$tries > 0} {
                     catch {read $fd}
+                    $primary set shrinklive$i [string repeat z 64]
+                    incr i
                     if {[status $primary repl_suffix_serve] == 0 &&
                         [status $primary connected_slaves] >= 1} {
                         break

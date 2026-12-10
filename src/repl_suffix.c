@@ -1142,19 +1142,24 @@ void replSuffixUnpin(long long offset) {
 
 /* Serve moves its read cursor forward: update the pin in place so Cap never
  * sees a moment with no floor for this reader (Unpin+PinMin would Cap between
- * and could reclaim past the still-needed cursor under max-bytes pressure). */
+ * and could reclaim past the still-needed cursor under max-bytes pressure).
+ * Do not EnforceCap here: per-chunk rewrite under over-Cap is main-thread amp;
+ * Cap runs on Append / ApplyMaxBytes / Unpin once the floor has moved. */
 void replSuffixPinAdvance(long long old_off, long long new_off) {
     if (!suffix.ready || new_off <= old_off) return;
     for (size_t i = 0; i < suffix.pin_count; i++) {
         if (suffix.pins[i] == old_off) {
             suffix.pins[i] = new_off;
-            /* Floor moved forward: reclaim the streamed prefix if over Cap. */
-            replSuffixEnforceCap();
             return;
         }
     }
     /* Old pin missing (should not happen on the Serve path): keep a floor. */
     replSuffixPinMin(new_off);
+}
+
+long long replSuffixPinMinOffset(void) {
+    if (!suffix.ready || suffix.pin_count == 0) return -1;
+    return replSuffixPinFloor();
 }
 
 long long replSuffixBaseOffset(void) {

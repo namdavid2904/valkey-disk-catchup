@@ -147,9 +147,9 @@ int bg_unlink(const char *filename) {
  *
  * When an ONLINE replica disconnects we record a "hold": its name
  * (ip:listening-port), the replication ID it was following and the last offset
- * it acknowledged. While at least one hold exists, the suffix file keeps
- * the bytes from replHoldsMinOffset() onwards after the in-memory backlog
- * trims them. No holds means nothing needs to be spilled.
+ * it acknowledged. Soft holds and active Serve pins drive spill: backlog trim
+ * spills from min(hold needs, pin floor). Cap may drop a hold while a pin
+ * still needs live trim bytes; no holds and no pins means nothing to spill.
  *
  * A hold goes away when the replica comes back and PSYNC is decided (MEMORY
  * or FULL), when a DISK handoff completes, when it expires
@@ -569,11 +569,11 @@ int replSuffixServeStep(void) {
         server.stat_catchup_disk_bytes_read += got;
         server.stat_catchup_bytes_sent += got;
         w->cursor += got;
-        /* Advance pin with the read cursor so Cap can reclaim streamed bytes.
-         * PinAdvance keeps a continuous floor (no Cap gap between unpin/pin).
-         * Do not raise the hold's ack floor here: those bytes are only queued,
-         * not replica-ACKed — a mid-Serve retry must still PSYNC from the
-         * disconnect ack. */
+        /* Advance pin with the read cursor. Cap reclaims streamed prefix on
+         * Append / Unpin, not here (per-chunk Cap rewrite amp). PinAdvance
+         * keeps a continuous floor. Do not raise the hold's ack floor: those
+         * bytes are only queued, not replica-ACKed — a mid-Serve retry must
+         * still PSYNC from the disconnect ack. */
         if (w->cursor > w->pin_off) {
             replSuffixPinAdvance(w->pin_off, w->cursor);
             w->pin_off = w->cursor;
@@ -916,16 +916,20 @@ void incrementalTrimReplicationBacklog(size_t max_blocks) {
         uint64_t encoded_offset = htonu64(fo->repl_offset);
         raxRemove(server.repl_backlog->blocks_index, (unsigned char *)&encoded_offset, sizeof(uint64_t), NULL);
 
-        /* Spill bytes holds still need before the block is freed. max-bytes 0
+        /* Spill bytes still needed before the block is freed. max-bytes 0
          * skips this entirely (stock path: one integer check, no holds walk).
-         * Always spill under server.replid (one copy; cap counts both files).
-         * replid2 reconnects find those bytes via HasRange/Read history fallback. */
+         * Floor is soft holds and active Serve pins: Cap may delete a hold
+         * while a pin still needs live trim bytes. Always spill under
+         * server.replid (one copy; cap counts both files). replid2 reconnects
+         * find those bytes via HasRange/Read history fallback. */
         if (server.repl_suffix_max_bytes != 0) {
-            long long hold_min = replHoldsMinOffset();
-            if (hold_min >= 0) {
+            long long spill_min = replHoldsMinOffset();
+            long long pin_min = replSuffixPinMinOffset();
+            if (pin_min >= 0 && (spill_min < 0 || pin_min < spill_min)) spill_min = pin_min;
+            if (spill_min >= 0) {
                 long long block_start = fo->repl_offset;
                 long long block_end = block_start + (long long)fo->used;
-                long long spill_from = hold_min > block_start ? hold_min : block_start;
+                long long spill_from = spill_min > block_start ? spill_min : block_start;
                 if (spill_from < block_end) {
                     size_t off = (size_t)(spill_from - block_start);
                     size_t n = (size_t)(block_end - spill_from);

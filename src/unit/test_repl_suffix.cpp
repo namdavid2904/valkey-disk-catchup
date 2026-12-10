@@ -699,7 +699,7 @@ TEST_F(ReplSuffixTest, PinBlocksEvictionPastFloor) {
     EXPECT_GE(replSuffixBaseOffset(), 15);
 }
 
-/* Serve advances the pin with the cursor so Cap can reclaim streamed prefix. */
+/* PinAdvance only moves the floor; Cap runs on ApplyMaxBytes / Unpin / Append. */
 TEST_F(ReplSuffixTest, AdvancingPinAllowsFurtherEviction) {
     server.repl_suffix_max_bytes = 20;
     replSuffixShutdown();
@@ -710,18 +710,22 @@ TEST_F(ReplSuffixTest, AdvancingPinAllowsFurtherEviction) {
     server.repl_suffix_max_bytes = 5;
     EXPECT_EQ(-1, replSuffixEvictOldest(0)); /* blocked by pin at 0 */
 
-    replSuffixPinAdvance(0, 10); /* Cap reclaims up to the new floor */
+    replSuffixPinAdvance(0, 10);
+    EXPECT_EQ(0, replSuffixBaseOffset()); /* Cap not on advance */
+    EXPECT_EQ(10, replSuffixPinMinOffset());
+
+    replSuffixApplyMaxBytes(); /* Cap up to the new floor */
     EXPECT_EQ(10, replSuffixBaseOffset());
-    EXPECT_EQ(10, replSuffixLength()); /* over cap until the last pin releases */
+    EXPECT_EQ(10, replSuffixLength());
 
     char buf[4];
-    EXPECT_EQ(4, replSuffixRead(ID_A, 10, buf, 4)); /* cursor still readable */
+    EXPECT_EQ(4, replSuffixRead(ID_A, 10, buf, 4));
 
     replSuffixUnpin(10);
     EXPECT_LE(replSuffixLength(), 5);
 }
 
-/* Unpin+PinMin would Cap with no floor; PinAdvance must keep the cursor covered. */
+/* PinAdvance keeps a continuous floor; Cap later must not pass the new pin. */
 TEST_F(ReplSuffixTest, PinAdvanceKeepsCursorUnderOverCap) {
     server.repl_suffix_max_bytes = 20;
     replSuffixShutdown();
@@ -733,8 +737,11 @@ TEST_F(ReplSuffixTest, PinAdvanceKeepsCursorUnderOverCap) {
     replSuffixApplyMaxBytes();
     EXPECT_EQ(20, replSuffixLength()); /* still pinned at 0 */
 
-    /* Advance only 4 bytes: Cap must not jump past the new pin to fit max-bytes. */
     replSuffixPinAdvance(0, 4);
+    EXPECT_EQ(0, replSuffixBaseOffset()); /* no rewrite on advance */
+    EXPECT_EQ(4, replSuffixPinMinOffset());
+
+    replSuffixApplyMaxBytes();
     EXPECT_EQ(4, replSuffixBaseOffset());
     EXPECT_EQ(16, replSuffixLength());
 

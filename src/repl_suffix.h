@@ -76,10 +76,13 @@ long long replSuffixEvictOldest(long long need_bytes);
 
 /* Pin the lowest offset an in-flight reader still needs; unpin when done.
  * Cap eviction must not move the base past any active pin. Advance moves an
- * existing pin forward without a Cap window where the floor is briefly gone. */
+ * existing pin forward without a Cap window where the floor is briefly gone;
+ * Cap itself runs on Append / ApplyMaxBytes / Unpin — not on every advance. */
 void replSuffixPinMin(long long offset);
 void replSuffixUnpin(long long offset);
 void replSuffixPinAdvance(long long old_off, long long new_off);
+/* Lowest active Serve pin, or -1 if none. Spill uses this with hold mins. */
+long long replSuffixPinMinOffset(void);
 
 long long replSuffixBaseOffset(void); /* -1 if none */
 long long replSuffixLength(void);     /* payload bytes; 0 if none */
