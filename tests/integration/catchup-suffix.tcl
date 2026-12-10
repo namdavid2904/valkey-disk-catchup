@@ -42,6 +42,9 @@ proc write_past_backlog {primary} {
 
 # After a failed mid-flight test the real replica may still be paused and a
 # deferred client may still sit in the replica list — reset before the next case.
+# Also drop holds left by nested replicas that were torn down (e.g. the concurrent
+# case): their disconnect creates a hold that would make "exactly 1 hold" asserts
+# fail under ASAN timing.
 proc recover_replica {primary replica replica_pid primary_host primary_port} {
     catch {resume_process $replica_pid}
     catch {$primary client kill type replica}
@@ -49,6 +52,15 @@ proc recover_replica {primary replica replica_pid primary_host primary_port} {
     $replica replicaof $primary_host $primary_port
     wait_replica_online $primary
     wait_replica_acked $primary
+
+    set ttl [lindex [$primary config get catchup-hold-ttl] 1]
+    $primary config set catchup-hold-ttl 1
+    wait_for_condition 50 100 {
+        [status $primary catchup_holds] == 0
+    } else {
+        fail "Stale catch-up holds did not expire during recover"
+    }
+    $primary config set catchup-hold-ttl $ttl
 }
 
 # Spill past Serve's 1 MiB high-water (plus typical TCP window) so an unread
