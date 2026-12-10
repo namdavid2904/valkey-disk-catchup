@@ -190,10 +190,10 @@ static int replSuffixResolveDir(char *buf, size_t buflen) {
         memcpy(buf, server.repl_suffix_dir, n + 1);
         return 1;
     }
+    /* Default: <cwd>/repl-suffix. CONFIG dir chdirs here before Init. */
     char cwd[PATH_MAX];
     if (getcwd(cwd, sizeof(cwd)) == NULL) return 0;
     size_t cwdlen = strlen(cwd);
-    /* cwd + "/repl-suffix" */
     if (cwdlen + 12 >= lim) return 0;
     memcpy(buf, cwd, cwdlen);
     memcpy(buf + cwdlen, "/repl-suffix", 13);
@@ -618,6 +618,8 @@ void replSuffixDrop(void) {
     int had_files = 0;
 
     if (!suffix.ready) return;
+    /* Abort in-flight Serve before wiping pins / files. */
+    replSuffixServeAbortAll();
     replSuffixSpillCancelAll();
     for (int i = 0; i < REPL_SUFFIX_MAX_FILES; i++) {
         if (suffix.files[i].path[0]) {
@@ -700,6 +702,37 @@ long long replSuffixRead(const char *replid, long long offset, char *buf, long l
     /* Claimed file may exist but not cover offset: preserve EOF vs missing. */
     n = replSuffixReadFile(replSuffixFind(replid), offset, buf, len);
     return n;
+}
+
+/* Resolve the open file Read would use for offset when Contains is false
+ * (EOF / pending). NULL if no candidate. */
+static replSuffixFile *replSuffixFileForAwait(const char *replid, long long offset) {
+    replSuffixFile *f;
+
+    if (!suffix.ready || replSuffixDisabled() || !replid) return NULL;
+    if (!replSuffixIdIsCurrent(replid)) return NULL;
+
+    f = replSuffixFind(replid);
+    if (f && f->open && offset == f->base_offset + f->payload_len) {
+        if (replSuffixIsReplid2(replid) && !replSuffixReplid2OffsetAllowed(offset)) return NULL;
+        return f;
+    }
+    /* Same fallback order as Read: spill lives under server.replid after failover. */
+    if (memcmp(replid, server.replid, CONFIG_RUN_ID_SIZE) != 0) {
+        f = replSuffixFind(server.replid);
+        if (f && f->open && offset == f->base_offset + f->payload_len) return f;
+    }
+    if (replSuffixIsReplid2(server.replid2) && memcmp(replid, server.replid2, CONFIG_RUN_ID_SIZE) != 0 &&
+        replSuffixReplid2OffsetAllowed(offset)) {
+        f = replSuffixFind(server.replid2);
+        if (f && f->open && offset == f->base_offset + f->payload_len) return f;
+    }
+    return NULL;
+}
+
+int replSuffixAwaitingSpill(const char *replid, long long offset) {
+    replSuffixFile *f = replSuffixFileForAwait(replid, offset);
+    return f && f->pending_len > 0;
 }
 
 /* Drop reservations for in-flight BIO chunks of one replid. Gap / empty-current

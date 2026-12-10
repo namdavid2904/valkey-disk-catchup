@@ -1993,6 +1993,9 @@ clear:
 void disconnectReplicas(void) {
     listIter li;
     listNode *ln;
+    /* Mid-DISK catch-up clients are not in server.replicas yet; abort them so
+     * they cannot keep a stale +CONTINUE after promote / primary ID change. */
+    replSuffixServeDisconnectAll();
     listRewind(server.replicas, &li);
     while ((ln = listNext(&li))) {
         client *replica = (client *)ln->value;
@@ -2200,6 +2203,8 @@ int freeClient(client *c) {
     /* Disk catch-up: must run while c->conn is still open (for the replica's
      * address) and before freeClientReplicationData() releases its backlog. */
     replHoldOnReplicaDisconnect(c);
+    /* Mid-Serve disconnect: unpin; hold (if any) stays for a later reconnect. */
+    replSuffixServeOnClientFree(c);
 
     /* Handle slot migration connection closed. */
     if (c->slot_migration_job) {

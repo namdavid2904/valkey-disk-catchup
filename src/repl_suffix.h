@@ -61,6 +61,11 @@ int replSuffixContains(const char *replid, long long offset);
  * server.replid only — avoids double-counting the cap). */
 long long replSuffixRead(const char *replid, long long offset, char *buf, long long len);
 
+/* True when Read would return 0 at offset only because BIO spill has not
+ * committed yet (committed end == offset and pending_len > 0). Same history
+ * fallback as Read. Serve must wait instead of treating this as a gap. */
+int replSuffixAwaitingSpill(const char *replid, long long offset);
+
 /* Append contiguous stream bytes that begin at offset. C_OK / C_ERR. */
 int replSuffixAppend(const char *replid, long long offset, const char *data, size_t len);
 

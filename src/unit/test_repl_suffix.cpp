@@ -309,6 +309,36 @@ TEST_F(ReplSuffixTest, BioWriteFailureMarksBroken) {
     EXPECT_EQ(0u, replSuffixSpillPending());
 }
 
+/* Serve must wait at committed EOF while BIO pending — not treat as a gap. */
+TEST_F(ReplSuffixTest, AwaitingSpillAtCommittedEnd) {
+    server.repl_suffix_max_bytes = 1024;
+    replSuffixShutdown();
+    replSuffixInit();
+    replSuffixSpillSetSyncForTest(0);
+    replSuffixSpillSetDeferBioForTest(1);
+
+    ASSERT_EQ(C_OK, replSuffixSpill(ID_A, 100, "abcd", 4));
+    EXPECT_EQ(4u, replSuffixSpillPending());
+    EXPECT_FALSE(replSuffixContains(ID_A, 100)); /* not committed yet */
+    /* No committed end yet (empty/new file with pending only): await at 100. */
+    EXPECT_EQ(1, replSuffixAwaitingSpill(ID_A, 100));
+
+    replSuffixSpillCompleteDeferredForTest();
+    replSuffixSpillPoll();
+    EXPECT_TRUE(replSuffixContains(ID_A, 100));
+    EXPECT_EQ(0, replSuffixAwaitingSpill(ID_A, 100));
+    EXPECT_EQ(0, replSuffixAwaitingSpill(ID_A, 104)); /* true EOF, no pending */
+
+    /* Second chunk deferred while first is committed: await at new end. */
+    replSuffixSpillSetDeferBioForTest(1);
+    ASSERT_EQ(C_OK, replSuffixSpill(ID_A, 104, "efgh", 4));
+    EXPECT_EQ(1, replSuffixAwaitingSpill(ID_A, 104));
+    EXPECT_EQ(0, replSuffixAwaitingSpill(ID_A, 100)); /* already committed */
+    replSuffixSpillCompleteDeferredForTest();
+    replSuffixSpillPoll();
+    EXPECT_EQ(0, replSuffixAwaitingSpill(ID_A, 104));
+}
+
 /* Drop while chunks are deferred: pending cleared, no broken on late complete. */
 TEST_F(ReplSuffixTest, DropInvalidatesDeferredSpill) {
     server.repl_suffix_max_bytes = 1024;

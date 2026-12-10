@@ -246,6 +246,14 @@ void replHoldRemove(const char *name) {
     if (ln) listDelNode(server.catchup_holds, ln);
 }
 
+/* Refresh TTL clock so a long DISK Serve does not lose its hold mid-stream. */
+void replHoldTouch(const char *name) {
+    listNode *ln;
+    if (!server.catchup_holds || !name) return;
+    ln = replHoldFind(name);
+    if (ln) ((replHold *)listNodeValue(ln))->created = server.unixtime;
+}
+
 /* A hold is only useful if a PSYNC from that replica could still pass the
  * history check in primaryTryPartialResynchronization(): same rule, using the
  * first offset the replica will ask for (ack_off + 1). */
@@ -345,11 +353,257 @@ int replSuffixHasRange(long long offset) {
     return 0;
 }
 
-/* Serve is not wired yet; DISK decisions fall through to FULL. */
+/* ------------------------- DISK CATCH-UP: SERVE ----------------------------
+ *
+ * Sequential per-replica DISK answer (no shared-read coalesce yet). PSYNC
+ * decide already checked hold + HasRange. Serve pins the start offset, sends
+ * +CONTINUE, and streams the gap from the suffix into the client reply buffer
+ * in beforeSleep steps. When Read hits suffix EOF, attach to the in-memory
+ * backlog only if the cursor is contiguous with it; otherwise close → FULL.
+ * Fanout (#8) may later replace this body while keeping replSuffixRead. */
+
+long long addReplyReplicationBacklog(client *c, long long offset);
+
+#define REPL_SUFFIX_SERVE_CHUNK (16 * 1024)
+#define REPL_SUFFIX_SERVE_HIGH_WATER (1024 * 1024)
+
+typedef struct replSuffixServeWaiter {
+    uint64_t client_id;
+    sds name;
+    char replid[CONFIG_RUN_ID_SIZE + 1];
+    long long cursor;
+    long long pin_off;
+    long long last_pending;    /* prior output bytes; drop ⇒ replica is reading */
+    monotime last_progress_us; /* for repl-timeout while not yet ONLINE */
+} replSuffixServeWaiter;
+
+static list *suffix_serve_waiters;
+
+static void replSuffixServeWaiterFree(void *p) {
+    replSuffixServeWaiter *w = p;
+    sdsfree(w->name);
+    zfree(w);
+}
+
+static void replSuffixServeEnsureList(void) {
+    if (suffix_serve_waiters) return;
+    suffix_serve_waiters = listCreate();
+    listSetFreeMethod(suffix_serve_waiters, replSuffixServeWaiterFree);
+}
+
+unsigned long replSuffixServeCount(void) {
+    return suffix_serve_waiters ? listLength(suffix_serve_waiters) : 0;
+}
+
+static int clientIsSuffixCatchup(client *c) {
+    return c && c->repl_data && c->repl_data->repl_catchup;
+}
+
+static long long replSuffixServePending(client *c) {
+    return getClientOutputBufferMemoryUsage(c) + c->bufpos;
+}
+
+/* Remove waiter ln. remove_hold forces FULL on reconnect; keep hold on plain disconnect. */
+static void replSuffixServeFail(listNode *ln, int remove_hold) {
+    replSuffixServeWaiter *w = listNodeValue(ln);
+    uint64_t id = w->client_id;
+    long long pin = w->pin_off;
+    sds name = sdsdup(w->name);
+    listDelNode(suffix_serve_waiters, ln);
+    replSuffixUnpin(pin);
+    if (remove_hold) replHoldRemove(name);
+    sdsfree(name);
+    client *c = lookupClientByID(id);
+    if (c) {
+        if (c->repl_data) c->repl_data->repl_catchup = 0;
+        freeClientAsync(c);
+    }
+}
+
+static void replSuffixServeHandoff(listNode *ln) {
+    replSuffixServeWaiter *w = listNodeValue(ln);
+    uint64_t id = w->client_id;
+    long long pin = w->pin_off;
+    long long off = w->cursor;
+    sds name = sdsdup(w->name);
+    listDelNode(suffix_serve_waiters, ln);
+    replSuffixUnpin(pin);
+
+    client *c = lookupClientByID(id);
+    if (!c || !c->repl_data) {
+        sdsfree(name);
+        return;
+    }
+
+    waitForClientIO(c);
+    c->repl_data->repl_catchup = 0;
+    c->flag.replica = 1;
+    c->repl_data->repl_state = REPLICA_STATE_ONLINE;
+    replicationCacheReplicaPeerIp(c);
+    c->repl_data->repl_ack_time = server.unixtime;
+    c->repl_data->repl_start_cmd_stream_on_ack = 0;
+    listAddNodeTail(server.replicas, c);
+    replHoldRemove(name);
+    serverLog(LL_NOTICE, "Disk catch-up for replica %s finished; attaching backlog at offset %lld.", name, off);
+    sdsfree(name);
+    addReplyReplicationBacklog(c, off);
+    refreshGoodReplicasCount();
+    moduleFireServerEvent(VALKEYMODULE_EVENT_REPLICA_CHANGE, VALKEYMODULE_SUBEVENT_REPLICA_CHANGE_ONLINE, NULL);
+}
+
 int replSuffixServe(client *c, long long offset) {
-    UNUSED(c);
-    UNUSED(offset);
-    return C_ERR;
+    char buf[128];
+    int buflen;
+    const char *asked;
+
+    if (!c->repl_data) return C_ERR;
+    /* Dual-channel RDB clients cannot take the DISK gap path. */
+    if (c->repl_data->associated_rdb_client_id) return C_ERR;
+    if (c->repl_data->repl_catchup) return C_ERR;
+    if (server.repl_suffix_max_bytes == 0 || replSuffixIsBroken()) return C_ERR;
+
+    asked = objectGetVal(c->argv[1]);
+    /* Read is history-aware; prefer the id the replica asked for when it is ours. */
+    if (strcasecmp(asked, server.replid) &&
+        (strcasecmp(asked, server.replid2) || offset > server.second_replid_offset)) {
+        return C_ERR;
+    }
+
+    replSuffixServeEnsureList();
+    replSuffixServeWaiter *w = zcalloc(sizeof(*w));
+    w->client_id = c->id;
+    w->name = sdsnew(replicationGetReplicaName(c));
+    valkey_strlcpy(w->replid, asked, sizeof(w->replid));
+    w->cursor = offset;
+    w->pin_off = offset;
+    w->last_progress_us = getMonotonicUs();
+    replSuffixPinMin(offset);
+    /* Hold was created at disconnect; refresh so TTL cannot kill spill mid-Serve. */
+    replHoldTouch(w->name);
+
+    if (c->repl_data->replica_capa & REPLICA_CAPA_PSYNC2) {
+        buflen = snprintf(buf, sizeof(buf), "+CONTINUE %s\r\n", server.replid);
+    } else {
+        buflen = snprintf(buf, sizeof(buf), "+CONTINUE\r\n");
+    }
+    addReplyProto(c, buf, buflen);
+
+    c->repl_data->repl_catchup = 1;
+    removeClientFromMemUsageBucket(c, 0);
+    listAddNodeTail(suffix_serve_waiters, w);
+    serverLog(LL_NOTICE, "Disk catch-up for replica %s starting at offset %lld.", w->name, offset);
+    return C_OK;
+}
+
+int replSuffixServeStep(void) {
+    char buf[REPL_SUFFIX_SERVE_CHUNK];
+    listIter li;
+    listNode *ln;
+    int want_awake = 0;
+    monotime now_us;
+
+    if (!suffix_serve_waiters || listLength(suffix_serve_waiters) == 0) return 0;
+
+    now_us = getMonotonicUs();
+    listRewind(suffix_serve_waiters, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        replSuffixServeWaiter *w = listNodeValue(ln);
+        client *c = lookupClientByID(w->client_id);
+        long long pending, got;
+
+        if (!c || c->flag.close_asap || !clientIsSuffixCatchup(c)) {
+            /* Disconnect or already cleared: unpin, keep hold for reconnect. */
+            replSuffixUnpin(w->pin_off);
+            if (c && c->repl_data) c->repl_data->repl_catchup = 0;
+            listDelNode(suffix_serve_waiters, ln);
+            continue;
+        }
+
+        /* Not in server.replicas yet, so replicationCron repl-timeout skips us. */
+        if (server.repl_timeout > 0 &&
+            now_us - w->last_progress_us > (monotime)server.repl_timeout * 1000000ULL) {
+            serverLog(LL_WARNING,
+                      "Replica %s made no disk catch-up progress for repl-timeout (%d s); falling back to full sync.",
+                      w->name, server.repl_timeout);
+            replSuffixServeFail(ln, 1);
+            continue;
+        }
+
+        pending = replSuffixServePending(c);
+        if (pending < w->last_pending) w->last_progress_us = now_us;
+        w->last_pending = pending;
+        if (pending >= REPL_SUFFIX_SERVE_HIGH_WATER) continue; /* writable event wakes us */
+
+        got = replSuffixRead(w->replid, w->cursor, buf, sizeof(buf));
+        if (got < 0) {
+            serverLog(LL_WARNING,
+                      "Disk catch-up read failed for replica %s at offset %lld; falling back to full sync.", w->name,
+                      w->cursor);
+            replSuffixServeFail(ln, 1);
+            continue;
+        }
+        if (got == 0) {
+            /* Suffix EOF only. Wait if BIO still has bytes at this cursor. */
+            if ((!server.repl_backlog || w->cursor < server.repl_backlog->offset) &&
+                replSuffixAwaitingSpill(w->replid, w->cursor)) {
+                want_awake = 1; /* SpillPoll + next step soon */
+                continue;
+            }
+            /* Attach when continuous with the in-memory backlog. */
+            if (!server.repl_backlog || w->cursor < server.repl_backlog->offset) {
+                serverLog(LL_WARNING,
+                          "Disk catch-up for replica %s hit a gap at offset %lld (backlog starts at %lld); "
+                          "falling back to full sync.",
+                          w->name, w->cursor, server.repl_backlog ? server.repl_backlog->offset : -1);
+                replSuffixServeFail(ln, 1);
+                continue;
+            }
+            if (pending > 0) continue; /* drain gap bytes before becoming ONLINE */
+            replSuffixServeHandoff(ln);
+            continue;
+        }
+
+        addReplyProto(c, buf, (size_t)got);
+        w->cursor += got;
+        w->last_progress_us = now_us;
+        want_awake = 1;
+    }
+    return want_awake;
+}
+
+static void replSuffixServeAbortAllInternal(int remove_hold, const char *reason) {
+    if (!suffix_serve_waiters) return;
+    while (listLength(suffix_serve_waiters)) {
+        listNode *ln = listFirst(suffix_serve_waiters);
+        replSuffixServeWaiter *w = listNodeValue(ln);
+        serverLog(LL_NOTICE, "Aborting disk catch-up for replica %s (%s).", w->name, reason);
+        replSuffixServeFail(ln, remove_hold);
+    }
+}
+
+void replSuffixServeAbortAll(void) {
+    replSuffixServeAbortAllInternal(1, "suffix dropped or backlog freed");
+}
+
+void replSuffixServeDisconnectAll(void) {
+    /* Keep holds: history may still be valid (e.g. via replid2) after promote. */
+    replSuffixServeAbortAllInternal(0, "replicas disconnected for resync");
+}
+
+void replSuffixServeOnClientFree(client *c) {
+    listIter li;
+    listNode *ln;
+
+    if (!clientIsSuffixCatchup(c) || !suffix_serve_waiters) return;
+    listRewind(suffix_serve_waiters, &li);
+    while ((ln = listNext(&li)) != NULL) {
+        replSuffixServeWaiter *w = listNodeValue(ln);
+        if (w->client_id != c->id) continue;
+        replSuffixUnpin(w->pin_off);
+        c->repl_data->repl_catchup = 0;
+        listDelNode(suffix_serve_waiters, ln);
+        return;
+    }
 }
 
 int catchupSiblingHasRange(long long offset) {
@@ -5703,8 +5957,8 @@ void replicationCron(void) {
      * without sub-replicas attached should still accumulate data into the
      * backlog, in order to reply to PSYNC queries if they are turned into
      * primaries after a failover. */
-    if (listLength(server.replicas) == 0 && server.repl_backlog_time_limit && server.repl_backlog &&
-        server.primary_host == NULL) {
+    if (listLength(server.replicas) == 0 && replSuffixServeCount() == 0 &&
+        server.repl_backlog_time_limit && server.repl_backlog && server.primary_host == NULL) {
         time_t idle = server.unixtime - server.repl_no_replicas_since;
 
         if (idle > server.repl_backlog_time_limit) {

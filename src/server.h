@@ -1267,6 +1267,8 @@ typedef struct ClientReplicationData {
     sds replica_nodeid;                  /* Node id in cluster mode. */
     /* Socket peer IP, cached when the replica goes ONLINE. */
     char replica_peer_ip[NET_IP_STR_LEN];
+    /* Non-zero while this client is streaming a disk-suffix gap (not ONLINE yet). */
+    int repl_catchup;
 } ClientReplicationData;
 
 typedef struct ClientModuleData {
@@ -3274,6 +3276,14 @@ catchupDecision catchupDecide(int history_ok, int in_ring, int too_old, int in_s
 const char *catchupDecisionName(catchupDecision d);
 int replSuffixHasRange(long long offset);
 int replSuffixServe(client *c, long long offset);
+/* One beforeSleep step. Returns non-zero if the event loop should not sleep
+ * (bytes queued this step, or waiting on in-flight spill). */
+int replSuffixServeStep(void);
+void replSuffixServeAbortAll(void);      /* Drop/backlog free: close + remove holds → FULL */
+void replSuffixServeDisconnectAll(void); /* promote/ID change: close, keep holds */
+void replSuffixServeOnClientFree(client *c);
+unsigned long replSuffixServeCount(void);
+void replHoldTouch(const char *name); /* refresh catchup-hold-ttl clock */
 int catchupSiblingHasRange(long long offset);
 int catchupRedirectServe(client *c, long long offset);
 void createReplicationBacklog(void);
