@@ -42,6 +42,7 @@
 #include "connection.h"
 #include "module.h"
 #include "cluster_migrateslots.h"
+#include "repl_redirect.h"
 
 #include <memory.h>
 #include <sys/time.h>
@@ -54,7 +55,6 @@
 
 void cleanupTransferResources(void);
 void replicationAbortSyncTransfer(void);
-void replicationDiscardCachedPrimary(void);
 void replicationResurrectCachedPrimary(connection *conn);
 void replicationResurrectProvisionalPrimary(void);
 void replicationSendAck(void);
@@ -352,15 +352,12 @@ int replSuffixServe(client *c, long long offset) {
     return C_ERR;
 }
 
-int catchupSiblingHasRange(long long offset) {
-    UNUSED(offset);
-    return 0;
+int catchupSiblingHasRange(const char *replid, long long offset, char *peer, size_t peer_len, long long *range_end) {
+    return replRedirectPeerAvailable(replid, offset, peer, peer_len, range_end);
 }
 
-int catchupRedirectServe(client *c, long long offset) {
-    UNUSED(c);
-    UNUSED(offset);
-    return C_ERR;
+int catchupRedirectServe(client *c, const char *replid, long long offset, const char *peer, long long range_end) {
+    return replRedirectEmitReply(c, replid, peer, offset, range_end);
 }
 
 /* ---------------------------------- PRIMARY -------------------------------- */
@@ -1199,8 +1196,13 @@ int primaryTryPartialResynchronization(client *c, long long psync_offset) {
          * the suffix from trimming the bytes it is reading, and a replica
          * dropped from a catch-up (its hold removed) would get DISK again. */
         int in_suffix = too_old && replHoldExists(replicationGetReplicaName(c)) && replSuffixHasRange(psync_offset);
-        catchupDecision decision = catchupDecide(1, 0, too_old, in_suffix,
-                                                 too_old && catchupSiblingHasRange(psync_offset));
+        char redirect_peer[NET_HOST_PORT_STR_LEN] = {0};
+        long long redirect_end = 0;
+        int redirect_available = too_old && !server.cluster_enabled &&
+                                 (c->repl_data->replica_capa & REPLICA_CAPA_CATCHUP_REDIRECT) &&
+                                 catchupSiblingHasRange(primary_replid, psync_offset, redirect_peer,
+                                                        sizeof(redirect_peer), &redirect_end);
+        catchupDecision decision = catchupDecide(1, 0, too_old, in_suffix, redirect_available);
         if (decision != CATCHUP_FULL) {
             serverLog(LL_NOTICE, "Catch-up decision for replica %s: %s", replicationGetReplicaName(c),
                       catchupDecisionName(decision));
@@ -1209,7 +1211,9 @@ int primaryTryPartialResynchronization(client *c, long long psync_offset) {
          * trimmed under the reader. A redirected replica sends PSYNC to us again
          * for the rest of the stream. */
         if (decision == CATCHUP_DISK && replSuffixServe(c, psync_offset) == C_OK) return C_OK;
-        if (decision == CATCHUP_REDIRECT && catchupRedirectServe(c, psync_offset) == C_OK) return C_OK;
+        if ((decision == CATCHUP_REDIRECT || (decision == CATCHUP_DISK && redirect_available)) &&
+            catchupRedirectServe(c, primary_replid, psync_offset, redirect_peer, redirect_end) == C_OK)
+            return C_OK;
         goto need_full_resync;
     }
 
@@ -1757,6 +1761,9 @@ void replconfCommand(client *c) {
                 }
             } else if (!strcasecmp(objectGetVal(c->argv[j + 1]), REPLICA_CAPA_SKIP_RDB_CHECKSUM_STR))
                 c->repl_data->replica_capa |= REPLICA_CAPA_SKIP_RDB_CHECKSUM;
+            else if (!server.cluster_enabled &&
+                     !strcasecmp(objectGetVal(c->argv[j + 1]), REPLICA_CAPA_CATCHUP_REDIRECT_STR))
+                c->repl_data->replica_capa |= REPLICA_CAPA_CATCHUP_REDIRECT;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "ack")) {
             /* REPLCONF ACK is used by replica to inform the primary the amount
              * of replication stream that it processed so far. It is an
@@ -1766,9 +1773,15 @@ void replconfCommand(client *c) {
             if (!c->flag.replica) return;
             if ((getLongLongFromObject(c->argv[j + 1], &offset) != C_OK)) return;
             if (offset > c->repl_data->repl_ack_off) c->repl_data->repl_ack_off = offset;
-            if (c->argc > j + 3 && !strcasecmp(objectGetVal(c->argv[j + 2]), "fack")) {
-                if ((getLongLongFromObject(c->argv[j + 3], &offset) != C_OK)) return;
-                if (offset > c->repl_data->repl_aof_off) c->repl_data->repl_aof_off = offset;
+            for (int k = j + 2; k + 1 < c->argc; k += 2) {
+                if (!strcasecmp(objectGetVal(c->argv[k]), "fack")) {
+                    if (getLongLongFromObject(c->argv[k + 1], &offset) != C_OK) return;
+                    if (offset > c->repl_data->repl_aof_off) c->repl_data->repl_aof_off = offset;
+                } else if (!strcasecmp(objectGetVal(c->argv[k]), "catchup-range")) {
+                    if (!(c->repl_data->replica_capa & REPLICA_CAPA_CATCHUP_REDIRECT) || server.cluster_enabled ||
+                        replRedirectRecordAdvertisement(c, objectGetVal(c->argv[k + 1])) == C_ERR)
+                        c->repl_data->catchup_range_time = 0;
+                }
             }
             c->repl_data->repl_ack_time = server.unixtime;
             /* If this was a diskless replication, we need to really put
@@ -1791,6 +1804,10 @@ void replconfCommand(client *c) {
             /* REPLCONF GETACK is used in order to request an ACK ASAP
              * to the replica. */
             if (server.primary_host && server.primary) replicationSendAck();
+            return;
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "catchup-range")) {
+            if (replRedirectServeRequest(c, objectGetVal(c->argv[j + 1])) == C_OK) return;
+            addReplyError(c, "Catch-up range unavailable");
             return;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "rdb-only")) {
             /* REPLCONF RDB-ONLY is used to identify the client only wants
@@ -2665,6 +2682,8 @@ void replicaBeforeLoadPrimaryRDB(connection *conn, int use_diskless_load) {
 }
 
 void replicaAfterLoadPrimaryRDB(connection *conn, rdbSaveInfo *rsi, int disk_based_sync) {
+    int send_initial_ack = conn != server.repl_rdb_transfer_s;
+
     /* Final setup of the connected replica <- primary link */
     if (conn == server.repl_rdb_transfer_s) {
         dualChannelSyncHandleRdbLoadCompletion();
@@ -2672,8 +2691,6 @@ void replicaAfterLoadPrimaryRDB(connection *conn, rdbSaveInfo *rsi, int disk_bas
         replicationCreatePrimaryClient(server.repl_transfer_s, rsi->repl_stream_db);
         server.repl_state = REPL_STATE_CONNECTED;
         server.repl_down_since = 0;
-        /* Send the initial ACK immediately to put this replica in online state. */
-        replicationSendAck();
     }
 
     /* Fire the primary link modules event. */
@@ -2692,6 +2709,9 @@ void replicaAfterLoadPrimaryRDB(connection *conn, rdbSaveInfo *rsi, int disk_bas
      * or not, in order to behave correctly if they are promoted to
      * primaries after a failover. */
     if (server.repl_backlog == NULL) createReplicationBacklog();
+    /* Advertise the retained history only after adopting the upstream ID/offset
+     * and creating the local backlog. */
+    if (send_initial_ack) replicationSendAck();
     serverLog(LL_NOTICE, "PRIMARY <-> REPLICA sync: Finished with success");
 
     if (server.supervised_mode == SUPERVISED_SYSTEMD) {
@@ -3783,6 +3803,7 @@ void dualChannelSyncHandleRdbLoadCompletion(void) {
 #define PSYNC_NOT_SUPPORTED 4
 #define PSYNC_TRY_LATER 5
 #define PSYNC_FULLRESYNC_DUAL_CHANNEL 6
+#define PSYNC_REDIRECT 7
 int replicaSendPsyncCommand(connection *conn) {
     char *psync_replid;
     char psync_offset[32];
@@ -3948,6 +3969,17 @@ int replicaProcessPsyncReply(connection *conn) {
          * be still not initialized. Create it. */
         if (server.repl_backlog == NULL) createReplicationBacklog();
         return PSYNC_CONTINUE;
+    }
+
+    if (!strncmp(reply, "+REDIRECT ", 10)) {
+        if (replRedirectStart(conn, reply) == C_OK) {
+            sdsfree(reply);
+            return PSYNC_REDIRECT;
+        }
+        /* A malformed redirect must not be retried as a valid partial sync. */
+        replicationDiscardCachedPrimary();
+        sdsfree(reply);
+        return PSYNC_TRY_LATER;
     }
 
     /* If we reach this point we received either an error (since the primary does
@@ -4170,8 +4202,8 @@ int syncWithPrimaryHandleSendHandshakeState(connection *conn) {
 
     // we can ignore primary's conditions when sending capa (is_primary_stream_verified=1)
     int send_skip_rdb_checksum_capa = replicationSupportSkipRDBChecksum(conn, useDisklessLoad(), 1);
-    char *argv[9] = {"REPLCONF", "capa", "eof", "capa", "psync2", NULL, NULL, NULL, NULL};
-    size_t lens[9] = {8, 4, 3, 4, 6, 0, 0, 0, 0};
+    char *argv[17] = {"REPLCONF", "capa", "eof", "capa", "psync2"};
+    size_t lens[17] = {8, 4, 3, 4, 6};
     int argc = 5;
     if (send_skip_rdb_checksum_capa) {
         argv[argc] = "capa";
@@ -4188,6 +4220,12 @@ int syncWithPrimaryHandleSendHandshakeState(connection *conn) {
         argv[argc] = "dual-channel";
         lens[argc] = strlen("dual-channel");
         argc++;
+    }
+    if (!server.cluster_enabled) {
+        argv[argc] = "capa";
+        lens[argc++] = 4;
+        argv[argc] = REPLICA_CAPA_CATCHUP_REDIRECT_STR;
+        lens[argc++] = strlen(REPLICA_CAPA_CATCHUP_REDIRECT_STR);
     }
     err = sendCommandArgv(conn, argc, argv, lens);
     if (err) goto err;
@@ -4549,6 +4587,8 @@ void syncWithPrimary(connection *conn) {
         return;
     }
 
+    if (psync_result == PSYNC_REDIRECT) return;
+
     /* Note: if PSYNC does not return WAIT_REPLY, it will take care of
      * uninstalling the read handler from the file descriptor. */
 
@@ -4753,6 +4793,8 @@ int cancelReplicationHandshake(int reconnect) {
 void replicationSetPrimary(char *ip, int port, int full_sync_required, bool disconnect_blocked) {
     int was_primary = server.primary_host == NULL;
 
+    replRedirectAbort();
+
     sdsfree(server.primary_host);
     server.primary_host = NULL;
     if (server.primary) {
@@ -4812,6 +4854,7 @@ void replicationSetPrimary(char *ip, int port, int full_sync_required, bool disc
 
 /* Cancel replication, setting the instance as a primary itself. */
 void replicationUnsetPrimary(void) {
+    replRedirectAbort();
     if (server.primary_host == NULL) return; /* Nothing to do. */
 
     /* Fire the primary link modules event. */
@@ -5013,6 +5056,7 @@ void roleCommand(client *c) {
             case REPL_STATE_CONNECTING: replica_state = "connecting"; break;
             case REPL_STATE_TRANSFER: replica_state = "sync"; break;
             case REPL_STATE_CONNECTED: replica_state = "connected"; break;
+            case REPL_STATE_CATCHUP_REDIRECT: replica_state = "catchup"; break;
             default: replica_state = "unknown"; break;
             }
         }
@@ -5030,13 +5074,20 @@ void replicationSendAck(void) {
     if (c != NULL) {
         int send_fack = server.fsynced_reploff != -1;
         c->flag.primary_force_reply = 1;
-        addReplyArrayLen(c, send_fack ? 5 : 3);
+        int send_range = !server.cluster_enabled;
+        addReplyArrayLen(c, 3 + (send_fack ? 2 : 0) + (send_range ? 2 : 0));
         addReplyBulkCString(c, "REPLCONF");
         addReplyBulkCString(c, "ACK");
         addReplyBulkLongLong(c, c->repl_data->reploff);
         if (send_fack) {
             addReplyBulkCString(c, "FACK");
             addReplyBulkLongLong(c, server.fsynced_reploff);
+        }
+        if (send_range) {
+            sds advertisement = replRedirectGetAdvertisement();
+            addReplyBulkCString(c, "CATCHUP-RANGE");
+            addReplyBulkCBuffer(c, advertisement, sdslen(advertisement));
+            sdsfree(advertisement);
         }
         c->flag.primary_force_reply = 0;
 
@@ -5575,6 +5626,7 @@ void replicationCron(void) {
     /* Check failover status first, to see if we need to start
      * handling the failover. */
     updateFailoverStatus();
+    replRedirectCron();
 
     /* Non blocking connection timeout? */
     if (server.primary_host && (server.repl_state == REPL_STATE_CONNECTING || replicaIsInHandshakeState()) &&

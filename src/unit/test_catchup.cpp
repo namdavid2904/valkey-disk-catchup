@@ -83,7 +83,9 @@ TEST_F(CatchupTest, DecideInvariants) {
 
 TEST_F(CatchupTest, StubsBehaveLikeStock) {
     EXPECT_EQ(0, replSuffixHasRange(100));
-    EXPECT_EQ(0, catchupSiblingHasRange(100));
+    char peer[NET_HOST_PORT_STR_LEN];
+    long long range_end = 0;
+    EXPECT_EQ(0, catchupSiblingHasRange(ID_A, 100, peer, sizeof(peer), &range_end));
 }
 
 TEST_F(CatchupTest, EmptyHoldsMeansNoSpill) {
