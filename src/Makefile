@@ -543,6 +543,7 @@ ENGINE_SERVER_OBJ = \
     rdb.o \
     rdma.o \
     release.o \
+    repl_redirect.o \
     replication.o \
     repl_suffix.o \
     resp_parser.o \

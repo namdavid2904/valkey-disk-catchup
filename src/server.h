@@ -404,6 +404,7 @@ typedef enum {
     /* --- End of handshake states --- */
     REPL_STATE_TRANSFER,  /* Receiving .rdb from primary */
     REPL_STATE_CONNECTED, /* Connected to primary */
+    REPL_STATE_CATCHUP_REDIRECT, /* Receiving a bounded range from a temporary sibling. */
 } repl_state;
 
 /* Replica rdb-channel replication state. Used in server.repl_rdb_channel_state for
@@ -452,6 +453,8 @@ typedef enum {
 #define REPLICA_CAPA_PSYNC2 (1 << 1)            /* Supports PSYNC2 protocol. */
 #define REPLICA_CAPA_DUAL_CHANNEL (1 << 2)      /* Supports dual channel replication sync */
 #define REPLICA_CAPA_SKIP_RDB_CHECKSUM (1 << 3) /* Supports skipping RDB checksum for sync requests. */
+#define REPLICA_CAPA_CATCHUP_REDIRECT (1 << 4)  /* Supports bounded peer catch-up redirects. */
+#define REPLICA_CAPA_CATCHUP_REDIRECT_STR "catchup-redirect"
 
 /* Replica capability strings */
 #define REPLICA_CAPA_SKIP_RDB_CHECKSUM_STR "skip-rdb-checksum" /* Supports skipping RDB checksum for sync requests. */
@@ -1257,6 +1260,11 @@ typedef struct ClientReplicationData {
     char *replica_addr;                  /* Optionally given by REPLCONF ip-address */
     int replica_version;                 /* Version on the form 0xMMmmpp. */
     short replica_capa;                  /* Replica capabilities: REPLICA_CAPA_* bitwise OR. */
+    char catchup_replid[CONFIG_RUN_ID_SIZE + 1]; /* Advertised sibling range history. */
+    long long catchup_range_start;       /* First available byte advertised by this replica. */
+    long long catchup_range_end;         /* First byte after the advertised range. */
+    time_t catchup_range_time;           /* Time of the last valid range advertisement. */
+    int catchup_range_readonly;          /* Whether this replica may serve peer catch-up. */
     short replica_req;                   /* Replica requirements: REPLICA_REQ_* */
     uint64_t associated_rdb_client_id;   /* The client id of this replica's rdb connection */
     time_t rdb_client_disconnect_time;   /* Time of the first freeClient call on this client. Used for delaying free. */
@@ -3248,6 +3256,7 @@ void replicationCachePrimary(client *c);
 void resizeReplicationBacklog(void);
 void replicationSetPrimary(char *ip, int port, int full_sync_required, bool disconnect_blocked);
 void replicationUnsetPrimary(void);
+void replicationDiscardCachedPrimary(void);
 void refreshGoodReplicasCount(void);
 int checkGoodReplicasStatus(void);
 void processClientsWaitingReplicas(void);
@@ -3274,11 +3283,17 @@ catchupDecision catchupDecide(int history_ok, int in_ring, int too_old, int in_s
 const char *catchupDecisionName(catchupDecision d);
 int replSuffixHasRange(long long offset);
 int replSuffixServe(client *c, long long offset);
-int catchupSiblingHasRange(long long offset);
-int catchupRedirectServe(client *c, long long offset);
+int catchupSiblingHasRange(const char *replid, long long offset, char *peer, size_t peer_len, long long *range_end);
+int catchupRedirectServe(client *c, const char *replid, long long offset, const char *peer, long long range_end);
+int replRedirectServeRequest(client *c, const char *request);
+int replRedirectStart(connection *primary_conn, const char *reply);
+int replRedirectIsActive(void);
+void replRedirectAbort(void);
+void replRedirectCron(void);
 void createReplicationBacklog(void);
 void freeReplicationBacklog(void);
 void replicationCachePrimaryUsingMyself(void);
+void trimCommandQueue(client *c);
 void feedReplicationBacklog(void *ptr, size_t len);
 void incrementalTrimReplicationBacklog(size_t blocks);
 int canFeedReplicaReplBuffer(client *replica);
@@ -3301,6 +3316,8 @@ void freeClientReplicationData(client *c);
 void replicaReceiveRDBFromPrimaryToDisk(connection *conn, int is_dual_channel);
 sds replicationSendAuth(connection *conn);
 sds receiveSynchronousResponse(connection *conn);
+sds sendCommand(connection *conn, ...);
+sds sendCommandArgv(connection *conn, int argc, char **argv, size_t *argv_lens);
 ConnectionType *connTypeOfReplication(void);
 robj *generateSelectCommand(int dictid);
 
