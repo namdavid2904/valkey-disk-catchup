@@ -87,6 +87,7 @@ static struct {
 static void replSuffixSpillCancelAll(void);
 static void replSuffixSpillChunkFree(replSuffixSpillChunk *chunk);
 static void replSuffixEnforceCap(void);
+static void replSuffixEnforceCapBatched(void);
 
 /* -------------------- helpers -------------------- */
 
@@ -837,7 +838,7 @@ int replSuffixAppend(const char *replid, long long offset, const char *data, siz
     }
 
     if (!replSuffixCommitLength(f, len)) return C_ERR;
-    replSuffixEnforceCap();
+    replSuffixEnforceCapBatched();
     return C_OK;
 }
 
@@ -1000,7 +1001,7 @@ void replSuffixSpillPoll(void) {
             replSuffixFile *f = replSuffixFind(chunk->replid);
             if (f && f->open && chunk->offset == f->base_offset + f->payload_len) {
                 if (replSuffixCommitLength(f, chunk->len)) {
-                    replSuffixEnforceCap();
+                    replSuffixEnforceCapBatched();
                 }
             } else {
                 /* Still-valid epoch but cannot commit: real desync, not a gap reset. */
@@ -1037,6 +1038,17 @@ static replSuffixFile *replSuffixOldestFile(void) {
     return oldest;
 }
 
+/* Same step sizing EvictOldest uses so Cap batches match rewrite cost. */
+static long long replSuffixCapStep(long long maxb, long long over) {
+    long long step = maxb / 16;
+    if (maxb >= (long long)(16 * 1024 * 1024)) {
+        if (step < (long long)(1024 * 1024)) step = (long long)(1024 * 1024);
+    } else if (step < 1) {
+        step = over > 0 ? over : 1;
+    }
+    return step;
+}
+
 long long replSuffixEvictOldest(long long need_bytes) {
     if (!suffix.ready || replSuffixDisabled()) return -1;
     replSuffixFile *f = replSuffixOldestFile();
@@ -1056,12 +1068,7 @@ long long replSuffixEvictOldest(long long need_bytes) {
 
     /* Evict in large steps so at-cap spill does not rewrite the whole file on
      * the main thread once per tiny chunk (would stall SET). */
-    step = maxb / 16;
-    if (maxb >= (long long)(16 * 1024 * 1024)) {
-        if (step < (long long)(1024 * 1024)) step = (long long)(1024 * 1024);
-    } else if (step < 1) {
-        step = over > 0 ? over : 1;
-    }
+    step = replSuffixCapStep(maxb, over);
     if (drop < step) drop = step;
     if (drop > f->payload_len) drop = f->payload_len;
 
@@ -1070,6 +1077,9 @@ long long replSuffixEvictOldest(long long need_bytes) {
      * reclaim past a hold may delete it (SuffixBaseMoved) and a mid-Serve
      * reconnect under Cap pressure may FULL. Pins keep the active reader. */
     long long floor = replSuffixPinFloor();
+    /* Rewrite invalidates the whole file's pending tail. While a Serve pin
+     * is active that pending can still be the reader's continuation — defer. */
+    if (suffix.pin_count != 0 && f->pending_len > 0) return -1;
     if (new_base > floor) new_base = floor;
     if (new_base <= f->base_offset) return -1;
     if (new_base > f->base_offset + f->payload_len) new_base = f->base_offset + f->payload_len;
@@ -1092,6 +1102,30 @@ static void replSuffixEnforceCap(void) {
         if (new_base < 0) break;
         replHoldsSuffixBaseMoved(new_base);
     }
+}
+
+/* Append / SpillPoll: while pinned, Cap only when a full eviction step of
+ * prefix is reclaimable (avoids rewrite amp on every small commit). Unpin and
+ * ApplyMaxBytes still call EnforceCap directly for a hard meet. */
+static void replSuffixEnforceCapBatched(void) {
+    long long maxb, total, over, reclaimable;
+    replSuffixFile *f;
+
+    if (suffix.pin_count == 0) {
+        replSuffixEnforceCap();
+        return;
+    }
+    maxb = server.repl_suffix_max_bytes;
+    if (maxb <= 0 || suffix.broken) return;
+    total = replSuffixTotalLength();
+    if (total <= maxb) return;
+    f = replSuffixOldestFile();
+    if (!f) return;
+    if (f->pending_len > 0) return; /* EvictOldest would defer anyway */
+    reclaimable = replSuffixPinFloor() - f->base_offset;
+    over = total - maxb;
+    if (reclaimable < replSuffixCapStep(maxb, over)) return;
+    replSuffixEnforceCap();
 }
 
 /* Apply a CONFIG change to repl-suffix-max-bytes: enable/disable/shrink. */

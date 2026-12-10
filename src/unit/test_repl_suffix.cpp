@@ -769,6 +769,32 @@ TEST_F(ReplSuffixTest, UnpinEnforcesCapAfterBlockedShrink) {
     EXPECT_LE(replSuffixLength(), 5);
 }
 
+/* Cap rewrite would drop pending tail; defer while a Serve pin is active. */
+TEST_F(ReplSuffixTest, CapDefersRewriteWhilePinnedPending) {
+    server.repl_suffix_max_bytes = 40;
+    replSuffixShutdown();
+    replSuffixInit();
+
+    ASSERT_EQ(C_OK, replSuffixAppend(ID_A, 0, "0123456789abcdefghij", 20));
+    replSuffixPinMin(10);
+    replSuffixSpillSetSyncForTest(0);
+    replSuffixSpillSetDeferBioForTest(1);
+    ASSERT_EQ(C_OK, replSuffixSpill(ID_A, 20, "wxyz", 4));
+
+    server.repl_suffix_max_bytes = 5;
+    EXPECT_EQ(-1, replSuffixEvictOldest(0)); /* pin + pending: no rewrite */
+
+    replSuffixSpillCompleteDeferredForTest();
+    replSuffixSpillPoll();
+    EXPECT_EQ(10, replSuffixEvictOldest(0)); /* pending gone: reclaim to pin */
+    EXPECT_EQ(10, replSuffixBaseOffset());
+
+    replSuffixUnpin(10);
+    EXPECT_LE(replSuffixLength(), 5);
+    replSuffixSpillSetDeferBioForTest(0);
+    replSuffixSpillSetSyncForTest(1);
+}
+
 /* Cap floor is pins only: a soft hold must not block reclaim past its offset. */
 TEST_F(ReplSuffixTest, CapReclaimsPastHoldWithoutPin) {
     list *saved = server.catchup_holds;
