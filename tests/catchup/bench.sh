@@ -17,6 +17,7 @@ here=$(dirname "$0")
 
 work=$(mktemp -d)
 pids=""
+servers=""
 # Resumes and stops every server and helper this run started, and removes the temp folder.
 cleanup() {
     for p in $pids; do kill -CONT "$p" 2>/dev/null || true; done
@@ -36,12 +37,29 @@ now_ms() { cli "$PORT" time | { read -r s && read -r us && echo $((s * 1000 + us
 # True if a server answers PING on the port.
 up() { cli "$1" ping >/dev/null 2>&1; }
 
-# wait_for <what> <command...>: retries the command, and fails the run after more than WAIT_S seconds. The clock
-# reads whole seconds, so the wait runs until the reading passes start + WAIT_S, not until it reaches it.
+# Fails the run if a server it started has exited, with the end of that server's log.
+check_servers() {
+    for sv in $servers; do
+        kill -0 "${sv#*:}" 2>/dev/null && continue
+        echo "bench.sh: valkey-server on port ${sv%:*} exited" >&2
+        if [ -s "$work/${sv%:*}/log" ]; then
+            tail -n 5 "$work/${sv%:*}/log" >&2
+            kept=$(mktemp)
+            cp "$work/${sv%:*}/log" "$kept"
+            echo "bench.sh: its log is kept at $kept" >&2
+        fi
+        exit 1
+    done
+}
+
+# wait_for <what> <command...>: retries the command, and fails the run when a server has exited or after more
+# than WAIT_S seconds. The clock reads whole seconds, so the wait runs until the reading passes start + WAIT_S,
+# not until it reaches it.
 wait_for() {
     what=$1; shift
     end=$(($(date +%s) + WAIT_S))
     until "$@"; do
+        check_servers
         if [ "$(date +%s)" -gt "$end" ]; then
             echo "bench.sh: gave up after ${WAIT_S}s waiting for $what" >&2
             exit 1
@@ -62,7 +80,10 @@ run() {
     "$@" &
     job=$!
     pids="$pids $job"
-    wait "$job"
+    rc=0
+    wait "$job" || { rc=$?; sleep 0.2; }
+    check_servers
+    [ "$rc" = 0 ] || exit "$rc"
     forget "$job"
 }
 
@@ -79,12 +100,8 @@ start() {
         --enable-debug-command yes --logfile "$work/$port/log" "$@" &
     pids="$pids $!"
     last=$!
+    servers="$servers $port:$last"
     wait_for "valkey-server on port $port" up "$port"
-    if ! kill -0 "$last" 2>/dev/null; then
-        echo "bench.sh: valkey-server on port $port exited:" >&2
-        tail -n 5 "$work/$port/log" >&2
-        exit 1
-    fi
 }
 
 # Replica caught up: link up and it has applied the primary's stream up to $2 (default: now).

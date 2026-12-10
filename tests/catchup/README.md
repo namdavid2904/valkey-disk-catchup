@@ -29,7 +29,7 @@ It prints one CSV row:
 | `full_syncs`, `partial_syncs` | how the primary answered the reconnects |
 | `repl_out_bytes` | bytes the primary sent to replicas during recovery: `total_net_repl_output_bytes`, plus `catchup_bytes_sent` on builds that have it, since a disk catch-up sends the gap before the client is flagged as a replica |
 | `disk_bytes_read` | suffix bytes read for catch-up (blank on builds without the disk catch-up INFO fields) |
-| `recovery_ms` | resume to fully caught up, read by polling: each check reads the replica's `INFO` twice and then waits 50 ms, so a value can run over the true time by up to one check (93 ms each at load average 8.6) |
+| `recovery_ms` | resume to fully caught up, read by polling: each check reads the replica's `INFO` twice and then waits 50 ms, so a value can run over the true time by up to one check (93 ms each when measured) |
 | `digest_match` | 1 if `DEBUG DIGEST` on every replica equals the primary's after recovery, else 0 (a wrong-history apply shows here) |
 | `insync_p50_ms`, `insync_p99_ms`, `insync_max_ms` | with `INSYNC=1`, SET plus `WAIT 1` latency on the primary during recovery, served by a replica that never disconnected |
 
@@ -52,7 +52,7 @@ Settings come from the environment:
 
 Run each scenario against three baselines:
 
-1. Stock 9.1.3 with the 10 MiB backlog: build `disk-catchup` and point
+1. Stock 9.1.3 with the 10 MiB backlog: build the `9.1` branch and point
    `VALKEY_SRC` at it.
 2. Stock with the backlog raised to the disk cap: same build with
    `BACKLOG=<cap>`.
@@ -122,9 +122,12 @@ exists, that every column of the `gap` row is described above, that
 `bench.sh` rejects any command but `gap` and `steady`, refuses a port
 something already answers on, exits 143 on SIGTERM without leaving servers
 behind, gives up on a stuck wait after `WAIT_S` and names what it waited for,
-waits at least `WAIT_S` before giving up, reports at least the gap once per
-replica in `repl_out_bytes`, and gives numeric timings without GNU `date`.
+fails at once and names the server when one exits, at startup or mid-run,
+keeps that server's log, fails a `steady` run that lost a replica,
+waits at least `WAIT_S` before giving up on one that runs, reports at least
+the gap once per replica in `repl_out_bytes`, and gives numeric timings
+without GNU `date`.
 Run it with the same `VALKEY_SRC`; on a DISK build add `TEST_BACKLOG=1mb` so
 the byte check takes the disk path. It uses ports `TEST_PORT` (default
-21700) to `TEST_PORT` + 51 and stops if something already answers on
+21700) to `TEST_PORT` + 71 and stops if something already answers on
 `TEST_PORT`.
