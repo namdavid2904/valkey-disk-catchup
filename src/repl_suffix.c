@@ -1049,10 +1049,33 @@ static long long replSuffixCapStep(long long maxb, long long over) {
     return step;
 }
 
+/* Writes f's in-flight chunks from memory and commits them, so a rewrite of f
+ * loses none. The worker skips them from here on; one it is already writing
+ * puts the same bytes at the same place. Returns 0 if the file is now broken. */
+static int replSuffixCommitInflight(replSuffixFile *f) {
+    for (replSuffixSpillChunk *chunk = suffix.spill_inflight; chunk; chunk = chunk->next) {
+        if (atomic_load_explicit(&chunk->epoch, memory_order_relaxed) != suffix.spill_epoch ||
+            memcmp(chunk->replid, f->replid, CONFIG_RUN_ID_SIZE) != 0)
+            continue;
+        atomic_store_explicit(&chunk->epoch, 0, memory_order_release);
+        if (suffix.spill_pending_bytes >= chunk->len) suffix.spill_pending_bytes -= chunk->len;
+        if (chunk->offset != f->base_offset + f->payload_len ||
+            pwrite(f->fd, chunk->data, chunk->len, chunk->file_off) != (ssize_t)chunk->len ||
+            !replSuffixCommitLength(f, chunk->len))
+            break;
+    }
+    if (f->pending_len == 0) return 1;
+    replSuffixMarkBroken();
+    return 0;
+}
+
 long long replSuffixEvictOldest(long long need_bytes) {
     if (!suffix.ready || replSuffixDisabled()) return -1;
     replSuffixFile *f = replSuffixOldestFile();
     if (!f) return -1;
+    /* A rewrite drops what is not committed. While a Serve pin is active the
+     * rewrite waits for the worker instead (below). */
+    if (suffix.pin_count == 0 && f->pending_len > 0 && !replSuffixCommitInflight(f)) return -1;
 
     long long maxb = server.repl_suffix_max_bytes;
     long long total = replSuffixTotalLength();
@@ -1083,10 +1106,6 @@ long long replSuffixEvictOldest(long long need_bytes) {
     if (new_base > floor) new_base = floor;
     if (new_base <= f->base_offset) return -1;
     if (new_base > f->base_offset + f->payload_len) new_base = f->base_offset + f->payload_len;
-
-    /* Same seam as gap: in-flight writes target the old layout/inode. */
-    replSuffixInvalidateInflightForReplid(f->replid);
-    f->pending_len = 0;
 
     long long old_base = f->base_offset;
     if (!replSuffixRewriteFrom(f, new_base)) return -1;
