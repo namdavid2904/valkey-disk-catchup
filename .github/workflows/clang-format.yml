@@ -30,7 +30,6 @@ jobs:
       - name: Set up Clang
         run: |
           sudo apt-get update -y
-          sudo apt-get upgrade -y
           sudo apt-get install clang-format-18 -y
       - name: Run clang-format
         id: clang-format
