@@ -545,6 +545,7 @@ ENGINE_SERVER_OBJ = \
     release.o \
     replication.o \
     repl_suffix.o \
+    repl_fanout.o \
     resp_parser.o \
     rio.o \
     script.o \
