@@ -73,7 +73,7 @@ proc recover_replica {primary replica replica_pid primary_host primary_port} {
 # Serve before the test asserts.
 proc write_past_backlog_stall_serve {primary} {
     set val [string repeat x 512]
-    for {set i 0} {$i < 8000} {incr i} { $primary set gap$i $val }
+    for {set i 0} {$i < 16000} {incr i} { $primary set gap$i $val }
 }
 
 # Pause the online replica, spill a large gap past the held offset, then PSYNC
@@ -82,7 +82,7 @@ proc write_past_backlog_stall_serve {primary} {
 # shrink the stall gap away before Serve enrolls.
 proc start_deferred_disk_serve {primary replica_pid replica_port primary_dir} {
     set ack [replica_ack_offset $primary]
-    $primary config set repl-suffix-max-bytes 8388608
+    $primary config set repl-suffix-max-bytes 16777216
     disconnect_paused_replica $primary $replica_pid
     write_past_backlog_stall_serve $primary
     wait_for_condition 200 100 {
