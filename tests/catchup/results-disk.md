@@ -1,6 +1,6 @@
 # Disk catch-up results
 
-Stock 9.1.3 and the disk catch-up build, run back to back in one session on a 10-core arm64 laptop.
+Stock 9.1.3 and the disk catch-up build, tested back to back on one machine. Other workloads can increase recovery time and reduce throughput.
 Dataset 256 MiB from `DEBUG POPULATE`, 1 KiB values, 10 MiB backlog unless a row says otherwise. Each row is
 the median of 3 runs with the range in brackets. Gaps and bytes are in MB of 1,000,000 bytes; backlog and
 file sizes are in MiB, as Valkey reads `10mb`. The disk rows set `--repl-suffix-max-bytes 128mb`, the size of
