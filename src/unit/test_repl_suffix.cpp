@@ -291,6 +291,42 @@ TEST_F(ReplSuffixTest, CapEnforcedOnAsyncSpillPoll) {
     EXPECT_FALSE(replSuffixContains(ID_A, 0));
 }
 
+/* A commit that goes over the cap while later chunks are still on their way to
+ * the file must not cost those chunks: the file keeps its newest max-bytes. */
+TEST_F(ReplSuffixTest, CapEvictionKeepsInflightSpill) {
+    server.repl_suffix_max_bytes = 16;
+    replSuffixShutdown();
+    replSuffixInit();
+    replSuffixSpillSetSyncForTest(0);
+    replSuffixSpillSetDeferBioForTest(1);
+
+    ASSERT_EQ(C_OK, replSuffixSpill(ID_A, 0, "0123456789ab", 12));
+    replSuffixSpillCompleteDeferredForTest();
+    replSuffixSpillPoll();
+    ASSERT_EQ(12, replSuffixLength());
+
+    /* The first is written, the second still queued, when the first commits. */
+    ASSERT_EQ(C_OK, replSuffixSpill(ID_A, 12, "cdefghij", 8));
+    replSuffixSpillCompleteDeferredForTest();
+    ASSERT_EQ(C_OK, replSuffixSpill(ID_A, 20, "KLMN", 4));
+    replSuffixSpillPoll();
+    replSuffixSpillCompleteDeferredForTest();
+    replSuffixSpillPoll();
+
+    ASSERT_EQ(C_OK, replSuffixSpill(ID_A, 24, "OPQR", 4));
+    replSuffixSpillCompleteDeferredForTest();
+    replSuffixSpillPoll();
+
+    EXPECT_EQ(0, replSuffixIsBroken());
+    EXPECT_EQ(0u, replSuffixSpillPending());
+    EXPECT_EQ(12, replSuffixBaseOffset());
+    EXPECT_EQ(16, replSuffixLength());
+    char buf[17];
+    memset(buf, 0, sizeof(buf));
+    EXPECT_EQ(16, replSuffixRead(ID_A, 12, buf, 16));
+    EXPECT_STREQ("cdefghijKLMNOPQR", buf);
+}
+
 /* BIO write failure (missing file) → broken, not a silent success. */
 TEST_F(ReplSuffixTest, BioWriteFailureMarksBroken) {
     server.repl_suffix_max_bytes = 1024;

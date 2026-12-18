@@ -73,7 +73,7 @@ proc recover_replica {primary replica replica_pid primary_host primary_port} {
 # Serve before the test asserts.
 proc write_past_backlog_stall_serve {primary} {
     set val [string repeat x 512]
-    for {set i 0} {$i < 8000} {incr i} { $primary set gap$i $val }
+    for {set i 0} {$i < 16000} {incr i} { $primary set gap$i $val }
 }
 
 # Pause the online replica, spill a large gap past the held offset, then PSYNC
@@ -82,7 +82,7 @@ proc write_past_backlog_stall_serve {primary} {
 # shrink the stall gap away before Serve enrolls.
 proc start_deferred_disk_serve {primary replica_pid replica_port primary_dir} {
     set ack [replica_ack_offset $primary]
-    $primary config set repl-suffix-max-bytes 8388608
+    $primary config set repl-suffix-max-bytes 16777216
     disconnect_paused_replica $primary $replica_pid
     write_past_backlog_stall_serve $primary
     wait_for_condition 200 100 {
@@ -614,6 +614,81 @@ start_server {tags {"repl"} overrides {save {} repl-suffix-max-bytes 1048576 rep
                 fail "Replica did not FULL after unclean suffix wipe"
             }
             wait_replica_online $primary
+        }
+    }
+}
+
+# --- Cap eviction while spill writes are in flight --------------------------
+
+start_server {tags {"repl"} overrides {save {} repl-suffix-max-bytes 8388608 repl-backlog-size 1mb}} {
+    set primary [srv 0 client]
+    set primary_host [srv 0 host]
+    set primary_port [srv 0 port]
+    $primary config set repl-diskless-sync-delay 0
+
+    start_server {overrides {save {}}} {
+        set far [srv 0 client]
+        set far_pid [srv 0 pid]
+        start_server {overrides {save {}}} {
+            set near [srv 0 client]
+            set near_pid [srv 0 pid]
+
+            $far replicaof $primary_host $primary_port
+            $near replicaof $primary_host $primary_port
+            wait_for_condition 100 100 {
+                [status $primary connected_slaves] == 2
+            } else {
+                fail "Replicas did not connect"
+            }
+
+            test {Cap eviction under large writes keeps the bytes a nearer replica still needs} {
+                # 256 KiB values trim several backlog blocks per command, so a
+                # spill commit finds later chunks still on their way to the file.
+                set big [string repeat x 262144]
+                $primary set warm 1
+                wait_for_ofs_sync $primary $far
+                wait_replica_acked $primary
+
+                # The far replica drops first; the near one reconnects from memory.
+                pause_process $far_pid
+                $primary client kill type replica
+                wait_for_condition 100 100 {
+                    [status $primary connected_slaves] == 1 && [status $primary catchup_holds] == 1
+                } else {
+                    fail "Only the far replica should be away"
+                }
+                for {set i 0} {$i < 24} {incr i} { $primary set far$i $big }
+                wait_replica_acked $primary
+                set near_off [status $primary master_repl_offset]
+
+                disconnect_paused_replica $primary $near_pid
+                assert_equal 2 [status $primary catchup_holds]
+                for {set i 0} {$i < 24} {incr i} { $primary set near$i $big }
+                wait_for_condition 100 100 {
+                    [status $primary repl_suffix_base_offset] + [status $primary repl_suffix_length] ==
+                    [status $primary repl_backlog_first_byte_offset]
+                } else {
+                    fail "The suffix file did not reach the backlog start"
+                }
+
+                # The cap reclaims past the far replica's offset, never the whole file.
+                assert_equal 0 [status $primary repl_suffix_broken]
+                assert {[status $primary repl_suffix_length] > 4 * 1024 * 1024}
+                assert {[status $primary repl_suffix_base_offset] <= $near_off + 1}
+                assert_equal 1 [status $primary catchup_holds]
+
+                set full_before [status $primary sync_full]
+                resume_process $near_pid
+                wait_for_condition 200 100 {
+                    [status $primary connected_slaves] == 1 && [status $primary repl_suffix_serve] == 0
+                } else {
+                    fail "The near replica did not catch up"
+                }
+                assert_equal $full_before [status $primary sync_full]
+                wait_for_ofs_sync $primary $near
+                assert_equal [$primary debug digest] [$near debug digest]
+                resume_process $far_pid
+            }
         }
     }
 }
