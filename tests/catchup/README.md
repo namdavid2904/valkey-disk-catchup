@@ -48,6 +48,22 @@ Settings come from the environment:
 | `BASE_PORT` | `21600` | primary port; replicas use the next ports |
 | `WAIT_S` | `300` | how long any wait (server start, sync, catch-up) may take before the run fails and names what it was waiting for |
 
+## Demo
+
+Build stock Valkey 9.1.3 and the disk catch-up branch using the build command
+above. Pass the `src` directory from each build to the demo.
+
+```sh
+sh tests/catchup/demo.sh tests/catchup /path/to/stock/src /path/to/disk-catchup/src
+```
+
+The demo runs both builds side by side on ports starting at 21600 and 23600.
+It reports recovery time, bytes sent, and whether each replica's data digest
+matches its primary. The defaults are one replica and a 50 MiB write gap.
+Pass the replica count and gap in MiB as the fourth and fifth arguments to
+change them. Set `DATASET_MB=1024` to use the dataset size from the recorded
+demo.
+
 ## Baselines
 
 Run each scenario against three baselines:

@@ -5,6 +5,13 @@ This project was forked from the open source Redis project right before the tran
 
 This README is just a fast *quick start* document. More details can be found under [valkey.io](https://valkey.io/)
 
+## Disk catch-up demo
+
+This fork can recover a disconnected replica from an on-disk replication
+suffix when the in-memory backlog no longer contains the writes it missed.
+The [catch-up guide](tests/catchup/README.md#demo) shows how to compare that
+recovery with a full sync on stock Valkey under the same outage.
+
 # What is Valkey?
 
 Valkey is a high-performance data structure server that primarily serves key/value workloads.
