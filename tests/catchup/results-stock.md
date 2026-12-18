@@ -1,7 +1,6 @@
 # Stock 9.1.3 baselines
 
-Built from the `9.1` branch (stock 9.1.3) and run on 2026-12-06 on an 8-core
-x86 laptop. Timings moved between runs, so read single runs as rough sizes.
+Built from the `9.1` branch (stock 9.1.3) and tested on one machine on 2026-12-06. Other workloads can increase recovery time and reduce throughput.
 Dataset 256 MiB from `DEBUG POPULATE`, 1 KiB values. Gaps and bytes sent in
 the first four tables are in MB of 1,000,000 bytes, with the exact byte count
 where it matters. Backlog and dataset sizes, and the write-rate and in-sync
